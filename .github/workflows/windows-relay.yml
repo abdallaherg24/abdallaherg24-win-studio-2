@@ -2,12 +2,6 @@
 #  .github/workflows/windows-relay.yml
 #  This repo: abdallaherg24/abdallaherg24-win-studio-2
 #  Peer repo: abdallaherg24/abdallaherg24-win-studio-1
-#
-#  TikTok LIVE Studio 24/7 relay on windows-latest with warm-overlap handover.
-#  SECURITY: this repo is PUBLIC. Do NOT add pull_request / pull_request_target /
-#  issue_comment triggers - only manual + repository_dispatch (both need write access).
-#  Public-log rule: no step may print IPs, URLs, tokens, paths or tool output that
-#  could contain them. Every native command below is silenced or filtered.
 # =============================================================================
 name: windows-relay
 
@@ -54,7 +48,7 @@ jobs:
       SESSION_ENC_KEY: ${{ secrets.SESSION_ENC_KEY }}
       STREAM_SOURCE_URL: ${{ secrets.STREAM_SOURCE_URL }}
       LOOP_VIDEO_URL: ${{ secrets.LOOP_VIDEO_URL }}
-      # --- optional repo Variables (Settings > Secrets and variables > Actions > Variables)
+      # --- optional repo Variables
       TS_TAG: ${{ vars.TS_TAG }}
       TIKTOK_WINGET_ID: ${{ vars.TIKTOK_WINGET_ID }}
       TIKTOK_INSTALLER_URL: ${{ vars.TIKTOK_INSTALLER_URL }}
@@ -62,7 +56,7 @@ jobs:
       GOLIVE_HOTKEY: ${{ vars.GOLIVE_HOTKEY }}
       GOLIVE_BUTTON_TEXT: ${{ vars.GOLIVE_BUTTON_TEXT }}
       GOLIVE_CLICK_REL: ${{ vars.GOLIVE_CLICK_REL }}
-      # --- event data (passed via env, never interpolated into scripts)
+      # --- event data
       EVENT_NAME: ${{ github.event_name }}
       SETUP_INPUT: ${{ inputs.setup_mode }}
       AUTO_GOLIVE: ${{ inputs.auto_golive }}
@@ -101,7 +95,6 @@ jobs:
           }
 
           Set-Content -Path C:\relay\lib.ps1 -Encoding ASCII -Value @'
-          # relay-lib.ps1 - dot-sourced by workflow steps, act.ps1 and the Desktop helper scripts.
           $ErrorActionPreference = 'Stop'
           $ProgressPreference    = 'SilentlyContinue'
           $RelayDir = 'C:\relay'
@@ -119,7 +112,6 @@ jobs:
 
           function Say([string]$m) { Write-Host ('[{0:HH:mm:ss}] {1}' -f (Get-Date), $m) }
 
-          # ---------------------------------------------------------------- vault (private repo, releases only)
           function Ensure-Release([string]$tag) {
             & gh api "repos/$Vault/releases/tags/$tag" --silent 2>$null
             $rc = $LASTEXITCODE
@@ -186,7 +178,6 @@ jobs:
             Remove-Item $out -Force -ErrorAction SilentlyContinue
           }
 
-          # ---------------------------------------------------------------- handover state
           function Get-State {
             $b = & gh api "repos/$Vault/releases/tags/handover-state" --jq .body 2>$null
             $rc = $LASTEXITCODE
@@ -194,6 +185,7 @@ jobs:
             if ($rc -ne 0 -or -not $b) { return $null }
             try { return (($b -join "`n") | ConvertFrom-Json) } catch { return $null }
           }
+
           function Set-State([string]$epoch, [string]$phase) {
             Ensure-Release 'handover-state'
             $id = & gh api "repos/$Vault/releases/tags/handover-state" --jq .id 2>$null
@@ -205,7 +197,6 @@ jobs:
             if ($rc -ne 0) { throw 'Cannot write handover state' }
           }
 
-          # ---------------------------------------------------------------- apps
           function Get-TikTokProcs {
             Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match 'TikTok' -or $_.ProcessName -match 'LIVE.?Studio' }
           }
@@ -262,7 +253,6 @@ jobs:
             return $true
           }
 
-          # ---------------------------------------------------------------- Go LIVE automation
           function Add-Win32 {
             if (([System.Management.Automation.PSTypeName]'W').Type) { return }
             Add-Type -TypeDefinition @"
@@ -316,7 +306,7 @@ jobs:
           function Invoke-Act([string]$Action, [int]$TimeoutSec = 120) {
             $done = Join-Path $RelayDir "act-$Action.done"
             Remove-Item $done -Force -ErrorAction SilentlyContinue
-            $arg  = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}\act.ps1" -Action {1}' -f $RelayDir, $Action
+            $arg  = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$RelayDir\act.ps1`" -Action $Action"
             $task = New-ScheduledTaskAction -Execute $Pwsh -Argument $arg
             $pri  = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\runneradmin" -LogonType Interactive -RunLevel Highest
             Register-ScheduledTask -TaskName "relay-$Action" -Action $task -Principal $pri -Force | Out-Null
@@ -422,7 +412,7 @@ jobs:
           Say "Mode: $mode"
           exit 0
 
-# ------------------------------------------------------------------ 1. RDP + firewall
+      # ------------------------------------------------------------------ 1. RDP + firewall
       - name: 1. Enable RDP, set password, lock RDP to the Tailscale range
         run: |
           . C:\relay\lib.ps1
@@ -483,6 +473,7 @@ jobs:
           $j = Start-Job -ScriptBlock { choco install vb-cable -y --no-progress *> $null }
           if (-not (Wait-Job $j -Timeout 420)) { Stop-Job $j; Say 'vb-cable install timed out' }
           Remove-Job $j -Force -ErrorAction SilentlyContinue
+          Restart-Service audiosrv -Force -ErrorAction SilentlyContinue
           Set-PSRepository PSGallery -InstallationPolicy Trusted
           Install-Module AudioDeviceCmdlets -Scope AllUsers -Force -AllowClobber
           Import-Module AudioDeviceCmdlets
@@ -490,7 +481,7 @@ jobs:
           Say "VB-CABLE present: $cable"
           $browser = [bool](@('C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe','C:\Program Files\Google\Chrome\Application\chrome.exe') | Where-Object { Test-Path $_ })
           Say "Edge/Chrome present: $browser"
-          if (-not $cable -and $env:MODE -eq 'run') { throw 'VB-CABLE is missing; audio capture would be silent' }
+          if (-not $cable) { Say 'NOTE: VB-CABLE not active; use Application/Window Audio Capture in TikTok LIVE Studio.' }
 
       # ------------------------------------------------------------------ 4. install TikTok LIVE Studio
       - name: 4. Install TikTok LIVE Studio (winget, then direct installer)
