@@ -425,6 +425,7 @@ jobs:
       # ------------------------------------------------------------------ 1. RDP + firewall
       - name: 1. Enable RDP, set password, lock RDP to the Tailscale range
         run: |
+          . C:\relay\lib.ps1
           $ErrorActionPreference = 'Stop'
           $u = [ADSI]'WinNT://./runneradmin,user'
           $u.SetPassword($env:RDP_PASSWORD); $u.SetInfo()
@@ -442,6 +443,7 @@ jobs:
       # ------------------------------------------------------------------ 2. Tailscale
       - name: 2. Tailscale (install, join, mask identifiers)
         run: |
+          . C:\relay\lib.ps1
           $ErrorActionPreference = 'Stop'
           $msi = Join-Path $env:RUNNER_TEMP 'tailscale.msi'
           Invoke-WebRequest 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile $msi -UseBasicParsing
