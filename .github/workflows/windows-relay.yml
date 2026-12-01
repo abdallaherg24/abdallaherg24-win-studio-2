@@ -122,14 +122,20 @@ jobs:
           # ---------------------------------------------------------------- vault (private repo, releases only)
           function Ensure-Release([string]$tag) {
             & gh api "repos/$Vault/releases/tags/$tag" --silent 2>$null
-            if ($LASTEXITCODE -eq 0) { return }
+            $rc = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($rc -eq 0) { return }
             & gh api -X POST "repos/$Vault/releases" -f "tag_name=$tag" -f "name=$tag" -f 'body={}' -F prerelease=true --silent 2>$null
-            if ($LASTEXITCODE -ne 0) { throw 'Cannot create vault release (vault initialised? GH_PAT valid?)' }
+            $rc = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($rc -ne 0) { throw 'Cannot create vault release (vault initialised? GH_PAT valid?)' }
           }
 
           function Test-SessionInVault {
             $names = & gh api "repos/$Vault/releases/tags/session-state" --jq '.assets|map(.name)|join(",")' 2>$null
-            if ($LASTEXITCODE -ne 0 -or -not $names) { return $false }
+            $rc = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($rc -ne 0 -or -not $names) { return $false }
             return (("$names" -split ',') -contains 'tiktok-session.7z')
           }
 
@@ -138,10 +144,14 @@ jobs:
             Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
             New-Item -ItemType Directory -Force $tmp | Out-Null
             & gh release download session-state -R $Vault -p tiktok-session.7z -D $tmp --clobber 2>$null | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw 'Session download failed' }
+            $rc = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($rc -ne 0) { throw 'Session download failed' }
             Stop-TikTok
             & $SevenZip x (Join-Path $tmp 'tiktok-session.7z') "-o$UserHome" "-p$($env:SESSION_ENC_KEY)" -y -bso0 -bsp0 | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw 'Session extract failed (wrong SESSION_ENC_KEY or corrupt archive)' }
+            $rc = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($rc -ne 0) { throw 'Session extract failed (wrong SESSION_ENC_KEY or corrupt archive)' }
             Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
           }
 
@@ -161,28 +171,38 @@ jobs:
                      '-xr!Cache','-xr!Code Cache','-xr!GPUCache','-xr!Crashpad',$out) + $present
               & $SevenZip @a | Out-Null
               $rc = $LASTEXITCODE
+              $global:LASTEXITCODE = 0
             } finally { Pop-Location }
             if ($rc -gt 1) { throw 'Archive creation failed' }
             & $SevenZip t $out "-p$($env:SESSION_ENC_KEY)" -bso0 -bsp0 | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw 'Archive verification failed - vault left untouched' }
+            $rc = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($rc -ne 0) { throw 'Archive verification failed - vault left untouched' }
             Ensure-Release 'session-state'
             & gh release upload session-state $out -R $Vault --clobber 2>$null | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw 'Upload to vault failed' }
+            $rc = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($rc -ne 0) { throw 'Upload to vault failed' }
             Remove-Item $out -Force -ErrorAction SilentlyContinue
           }
 
           # ---------------------------------------------------------------- handover state
           function Get-State {
             $b = & gh api "repos/$Vault/releases/tags/handover-state" --jq .body 2>$null
-            if ($LASTEXITCODE -ne 0 -or -not $b) { return $null }
+            $rc = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($rc -ne 0 -or -not $b) { return $null }
             try { return (($b -join "`n") | ConvertFrom-Json) } catch { return $null }
           }
           function Set-State([string]$epoch, [string]$phase) {
             Ensure-Release 'handover-state'
             $id = & gh api "repos/$Vault/releases/tags/handover-state" --jq .id 2>$null
+            $global:LASTEXITCODE = 0
             $body = @{ epoch = $epoch; phase = $phase; by = $env:RELAY_NAME; ts = (Get-Date).ToUniversalTime().ToString('o') } | ConvertTo-Json -Compress
             & gh api -X PATCH "repos/$Vault/releases/$id" -f "body=$body" --silent 2>$null | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw 'Cannot write handover state' }
+            $rc = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($rc -ne 0) { throw 'Cannot write handover state' }
           }
 
           # ---------------------------------------------------------------- apps
@@ -308,6 +328,7 @@ jobs:
             }
             Say "No interactive session answered '$Action'; running in the step session"
             & $Pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RelayDir 'act.ps1') -Action $Action | Out-Null
+            $global:LASTEXITCODE = 0
             if (Test-Path $done) { return (Get-Content $done -Raw).Trim() }
             return 'timeout'
           }
@@ -399,6 +420,7 @@ jobs:
           elseif (-not (Test-SessionInVault)) { $mode = 'setup'; Say 'No saved session in the vault -> first-time setup mode.' }
           Add-Content -Path $env:GITHUB_ENV -Encoding utf8 -Value "MODE=$mode"
           Say "Mode: $mode"
+          exit 0
 
       # ------------------------------------------------------------------ 1. RDP + firewall
       - name: 1. Enable RDP, set password, lock RDP to the Tailscale range
@@ -429,15 +451,18 @@ jobs:
           $tsArgs = @('up', "--auth-key=$($env:TS_AUTHKEY)", "--hostname=$($env:RELAY_NAME)", '--unattended', '--accept-dns=false', '--reset')
           if ($env:TS_TAG) { $tsArgs += "--advertise-tags=$($env:TS_TAG)" }
           & $ts @tsArgs *> $null
+          $global:LASTEXITCODE = 0
           $ok = $false
           for ($i = 0; $i -lt 30; $i++) {
             $st = & $ts status --json 2>$null | ConvertFrom-Json
+            $global:LASTEXITCODE = 0
             if ($st.BackendState -eq 'Running') { $ok = $true; break }
             Start-Sleep 2
           }
           if (-not $ok) { throw 'Tailscale did not reach Running state' }
           $ip4 = ((& $ts ip -4) | Select-Object -First 1).Trim()
           $ip6 = ((& $ts ip -6) | Select-Object -First 1).Trim()
+          $global:LASTEXITCODE = 0
           $dns = ([string]$st.Self.DNSName).TrimEnd('.')
           foreach ($m in @($ip4, $ip6, $dns, [string]$st.Self.HostName, [string]$st.MagicDNSSuffix)) {
             if ($m) { Write-Output "::add-mask::$m" }
@@ -507,7 +532,9 @@ jobs:
           if (-not $env:LOOP_VIDEO_URL) { Say 'No LOOP_VIDEO_URL set - skipping video download.'; exit 0 }
           $vid = Join-Path $RelayDir 'loop.mp4'
           & curl.exe -sSL -f --retry 3 --retry-delay 5 -o $vid "$($env:LOOP_VIDEO_URL)"
-          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $vid) -or (Get-Item $vid).Length -lt 10240) {
+          $rc = $LASTEXITCODE
+          $global:LASTEXITCODE = 0
+          if ($rc -ne 0 -or -not (Test-Path $vid) -or (Get-Item $vid).Length -lt 10240) {
             throw 'Loop video download failed (check LOOP_VIDEO_URL direct link)'
           }
           Say 'Loop video ready.'
@@ -544,7 +571,9 @@ jobs:
               $s = Get-State
               if ($s -and "$($s.epoch)" -eq $env:HO_EPOCH -and $s.phase -eq 'released') { Say 'Outgoing runner released.'; break }
               $rs = & gh api "repos/$($env:HO_FROM_REPO)/actions/runs/$($env:HO_FROM_RUN)" --jq .status 2>$null
-              if ($LASTEXITCODE -eq 0 -and "$rs" -eq 'completed') { Say 'Outgoing run already finished.'; break }
+              $rc = $LASTEXITCODE
+              $global:LASTEXITCODE = 0
+              if ($rc -eq 0 -and "$rs" -eq 'completed') { Say 'Outgoing run already finished.'; break }
               Start-Sleep 5
             }
             $r = Invoke-Act 'golive' 90
@@ -598,7 +627,9 @@ jobs:
             & gh api -X POST "repos/$($env:PEER_REPO)/dispatches" -f event_type=handover_to_next `
               -f "client_payload[epoch]=$epoch" -f "client_payload[from_repo]=$($env:GITHUB_REPOSITORY)" `
               -f "client_payload[from_run_id]=$($env:GITHUB_RUN_ID)" --silent 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) { $sent = $true } else { Start-Sleep 10 }
+            $rc = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($rc -eq 0) { $sent = $true } else { Start-Sleep 10 }
           }
           if (-not $sent) {
             Say 'Dispatch to the peer FAILED (GH_PAT permissions?). Staying live until the runner limit.'
