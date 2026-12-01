@@ -422,13 +422,14 @@ jobs:
           Say "Mode: $mode"
           exit 0
 
-      # ------------------------------------------------------------------ 1. RDP + firewall
+# ------------------------------------------------------------------ 1. RDP + firewall
       - name: 1. Enable RDP, set password, lock RDP to the Tailscale range
         run: |
           . C:\relay\lib.ps1
           $ErrorActionPreference = 'Stop'
           $u = [ADSI]'WinNT://./runneradmin,user'
-          $u.SetPassword($env:RDP_PASSWORD); $u.SetInfo()
+          $u.SetPassword($env:RDP_PASSWORD)
+          $u.SetInfo()
           Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
           Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name UserAuthentication -Value 1
           Get-NetFirewallRule | Where-Object { $_.DisplayGroup -match 'Remote Desktop' -or $_.DisplayName -match 'Remote Desktop' } | Disable-NetFirewallRule
