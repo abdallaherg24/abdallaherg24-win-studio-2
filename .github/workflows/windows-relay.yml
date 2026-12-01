@@ -1,6 +1,7 @@
 # =============================================================================
 #  .github/workflows/windows-relay.yml
-#  This repo: abdallaherg24/win-studio-2  |  Peer: abdallaherg24/win-studio-1
+#  This repo: abdallaherg24/abdallaherg24-win-studio-2
+#  Peer repo: abdallaherg24/abdallaherg24-win-studio-1
 #
 #  TikTok LIVE Studio 24/7 relay on windows-latest with warm-overlap handover.
 #  SECURITY: this repo is PUBLIC. Do NOT add pull_request / pull_request_target /
@@ -43,8 +44,8 @@ jobs:
       run:
         shell: pwsh
     env:
-      RELAY_NAME: win-studio-2
-      PEER_REPO: abdallaherg24/win-studio-1
+      RELAY_NAME: abdallaherg24-win-studio-2
+      PEER_REPO: abdallaherg24/abdallaherg24-win-studio-1
       VAULT_REPO: abdallaherg24/tt-session-vault
       # --- secrets (auto-masked in logs)
       GH_TOKEN: ${{ secrets.GH_PAT }}
@@ -631,7 +632,8 @@ jobs:
       - name: 9. Cleanup
         if: always()
         run: |
-          & 'C:\Program Files\Tailscale\tailscale.exe' logout *> $null
+          if (Test-Path 'C:\Program Files\Tailscale\tailscale.exe') {
+            & 'C:\Program Files\Tailscale\tailscale.exe' logout *> $null
+          }
           Remove-Item C:\relay\*.7z, C:\relay\dl -Recurse -Force -ErrorAction SilentlyContinue
           exit 0
-```[cite: 1, 2]
