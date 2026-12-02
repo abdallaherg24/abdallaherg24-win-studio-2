@@ -1,0 +1,3023 @@
+name: Win Studio 24-7 Relay
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Boot mode (auto, handoff, cold-restore, cold-fresh)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - handoff
+          - cold-restore
+          - cold-fresh
+      duration_min:
+        description: 'Session duration in minutes (default 340)'
+        required: false
+        default: '340'
+        type: string
+  repository_dispatch:
+    types:
+      - switch-studio
+
+concurrency:
+  group: win-studio-relay-${{ github.repository }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: powershell
+
+jobs:
+  relay:
+    runs-on: windows-2022
+    timeout-minutes: 358
+    env:
+      VAULT_REPO: 'abdallaherg24/tt-session-vault'
+      REPO_1: ${{ vars.REPO_STUDIO_1 || 'abdallaherg24/abdallaherg24-win-studio-1' }}
+      REPO_2: ${{ vars.REPO_STUDIO_2 || 'abdallaherg24/abdallaherg24-win-studio-2' }}
+      THIS_REPO: ${{ github.repository }}
+      TS_HOSTNAME: 'win-studio'
+      RELEASE_TAG: 'machine-studio-latest'
+      STATE_FILE: 'studio-state.7z'
+      FLAG_FILE: 'studio-ip-handoff.flag'
+      CANCEL_FILE: 'studio-ip-handoff.cancel'
+      RELEASED_FILE: 'studio-released'
+      EVENT_TYPE: 'switch-studio'
+      PROFILE_SUBDIR: 'studio'
+      DURATION_MIN: ${{ github.event.inputs.duration_min || github.event.client_payload.duration_min || '340' }}
+      INPUT_MODE: ${{ github.event.inputs.mode || github.event.client_payload.mode || 'auto' }}
+      PRE_SAVE_MIN: '12'
+      HANDOFF_SAFETY_SEC: '15'
+      HANDOFF_SETTLE_SEC: '12'
+      RELEASE_WAIT_SEC: '150'
+      POLL_SEC: '4'
+      GH_RUN_ID: ${{ github.run_id }}
+      GH_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+      RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+      GH_PAT: ${{ secrets.GH_PAT }}
+      GH_TOKEN: ${{ secrets.GH_PAT }}
+      SESSION_ENC_KEY: ${{ secrets.SESSION_ENC_KEY }}
+      RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
+
+    steps:
+      - name: 01 Initialize Windows helper scripts and desktop shortcuts
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $dirs = @(
+            'C:\Persist\scripts',
+            'C:\Persist\config',
+            'C:\Persist\control',
+            'C:\Persist\state',
+            'C:\Persist\logs',
+            'C:\Tools\VDD',
+            'C:\IddSampleDriver',
+            'C:\WinStudio',
+            'C:\RcloneCache'
+          )
+          foreach ($d in $dirs) {
+            if (-not (Test-Path -LiteralPath $d)) {
+              New-Item -ItemType Directory -Path $d -Force | Out-Null
+            }
+          }
+
+          $transientFiles = @(
+            'C:\Persist\control\sync.pause',
+            'C:\Persist\control\switching.flag',
+            'C:\Persist\control\shutdown.flag',
+            'C:\Persist\control\end-live-done.flag',
+            'C:\Persist\control\save.req',
+            'C:\Persist\control\switch.req',
+            'C:\Persist\control\tailscale-ready.flag',
+            'C:\Persist\control\ts-ip.txt',
+            'C:\Persist\control\request.status',
+            'C:\Persist\control\boot-mode.txt'
+          )
+          foreach ($tf in $transientFiles) {
+            if (Test-Path -LiteralPath $tf) {
+              Remove-Item -LiteralPath $tf -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          $thisRepo = [string]$env:THIS_REPO
+          $repo1 = [string]$env:REPO_1
+          $repo2 = [string]$env:REPO_2
+          if ($thisRepo -ieq $repo1) {
+            $partnerRepo = $repo2
+          } elseif ($thisRepo -ieq $repo2) {
+            $partnerRepo = $repo1
+          } else {
+            Write-Warning "THIS_REPO ($thisRepo) does not match REPO_1 ($repo1) or REPO_2 ($repo2). Falling back to self-relay."
+            $partnerRepo = $thisRepo
+          }
+
+          $configObj = @{
+            vault_repo         = [string]$env:VAULT_REPO
+            repo_1             = $repo1
+            repo_2             = $repo2
+            this_repo          = $thisRepo
+            partner_repo       = $partnerRepo
+            ts_hostname        = [string]$env:TS_HOSTNAME
+            release_tag        = [string]$env:RELEASE_TAG
+            state_file         = [string]$env:STATE_FILE
+            flag_file          = [string]$env:FLAG_FILE
+            cancel_file        = [string]$env:CANCEL_FILE
+            released_file      = [string]$env:RELEASED_FILE
+            event_type         = [string]$env:EVENT_TYPE
+            profile_subdir     = [string]$env:PROFILE_SUBDIR
+            duration_min       = [int]$env:DURATION_MIN
+            pre_save_min       = [int]$env:PRE_SAVE_MIN
+            handoff_safety_sec = [int]$env:HANDOFF_SAFETY_SEC
+            handoff_settle_sec = [int]$env:HANDOFF_SETTLE_SEC
+            release_wait_sec   = [int]$env:RELEASE_WAIT_SEC
+            poll_sec           = [int]$env:POLL_SEC
+            gh_run_id          = [string]$env:GH_RUN_ID
+            gh_run_url         = [string]$env:GH_RUN_URL
+          }
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          $configJson = ConvertTo-Json -InputObject $configObj -Depth 6
+          [System.IO.File]::WriteAllText('C:\Persist\config\config.json', $configJson, $utf8NoBom)
+
+          $excludesContent = @(
+            '*.lock',
+            '*.tmp',
+            '*.temp',
+            '*.log',
+            '*.ldb.tmp',
+            'SingletonLock',
+            'SingletonCookie',
+            'SingletonSocket',
+            'lockfile',
+            'LOCK',
+            'Crashpad/**',
+            'Code Cache/**',
+            'GPUCache/**',
+            'GrShaderCache/**',
+            'ShaderCache/**',
+            'DawnCache/**',
+            'DawnGraphiteCache/**',
+            'DawnWebGPUCache/**',
+            'Service Worker/CacheStorage/**',
+            'Service Worker/ScriptCache/**',
+            'Cache/**',
+            'WebCache/**',
+            '.restored-ok',
+            'System Volume Information/**',
+            '$RECYCLE.BIN/**'
+          ) -join "`r`n"
+          [System.IO.File]::WriteAllText('C:\Persist\config\rclone-excludes.txt', $excludesContent, $utf8NoBom)
+
+          & powercfg /change standby-timeout-ac 0 | Out-Null
+          & powercfg /change hibernate-timeout-ac 0 | Out-Null
+          & powercfg /change monitor-timeout-ac 0 | Out-Null
+          & powercfg /change disk-timeout-ac 0 | Out-Null
+
+          $persPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization'
+          if (-not (Test-Path -LiteralPath $persPath)) {
+            New-Item -Path $persPath -Force | Out-Null
+          }
+          Set-ItemProperty -Path $persPath -Name 'NoLockScreen' -Value 1 -Type DWord -Force
+
+          $sysPolPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+          if (-not (Test-Path -LiteralPath $sysPolPath)) {
+            New-Item -Path $sysPolPath -Force | Out-Null
+          }
+          Set-ItemProperty -Path $sysPolPath -Name 'DisableLockWorkstation' -Value 1 -Type DWord -Force
+
+          $deskKey = 'HKCU:\Control Panel\Desktop'
+          if (Test-Path -LiteralPath $deskKey) {
+            Set-ItemProperty -Path $deskKey -Name 'ScreenSaveActive' -Value '0' -Force
+          }
+
+          if (-not (Get-Command '7z.exe' -ErrorAction SilentlyContinue) -and -not (Test-Path -LiteralPath 'C:\Program Files\7-Zip\7z.exe')) {
+            & choco install 7zip -y --no-progress
+          }
+
+          $libScript = @'
+          $ErrorActionPreference = 'Stop'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+          function Write-Utf8NoBom {
+              param(
+                  [Parameter(Mandatory = $true)][string]$Path,
+                  [Parameter(Mandatory = $true)][string]$Content
+              )
+              $dir = Split-Path -Parent $Path
+              if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+                  New-Item -ItemType Directory -Path $dir -Force | Out-Null
+              }
+              $enc = New-Object System.Text.UTF8Encoding($false)
+              [System.IO.File]::WriteAllText($Path, $Content, $enc)
+          }
+
+          function Write-RelayLog {
+              param(
+                  [Parameter(Mandatory = $true)][string]$Message,
+                  [string]$Level = 'INFO',
+                  [string]$LogFile = 'C:\Persist\logs\relay.log'
+              )
+              $ts = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+              $line = "[$ts] [$Level] $Message"
+              Write-Host $line
+              try {
+                  $dir = Split-Path -Parent $LogFile
+                  if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+                      New-Item -ItemType Directory -Path $dir -Force | Out-Null
+                  }
+                  $enc = New-Object System.Text.UTF8Encoding($false)
+                  [System.IO.File]::AppendAllText($LogFile, $line + "`r`n", $enc)
+              } catch {
+              }
+          }
+
+          function Get-RelayConfig {
+              $raw = [System.IO.File]::ReadAllText('C:\Persist\config\config.json').TrimStart([char]0xFEFF)
+              return ($raw | ConvertFrom-Json)
+          }
+
+          function Get-7zPath {
+              $cmd = Get-Command '7z.exe' -ErrorAction SilentlyContinue
+              if ($cmd) { return $cmd.Source }
+              $candidates = @(
+                  'C:\Program Files\7-Zip\7z.exe',
+                  'C:\Program Files (x86)\7-Zip\7z.exe',
+                  'C:\ProgramData\chocolatey\bin\7z.exe'
+              )
+              foreach ($c in $candidates) {
+                  if (Test-Path -LiteralPath $c) { return $c }
+              }
+              throw '7z.exe not found on system.'
+          }
+
+          function Get-RclonePath {
+              $cmd = Get-Command 'rclone.exe' -ErrorAction SilentlyContinue
+              if ($cmd) { return $cmd.Source }
+              $candidates = @(
+                  'C:\ProgramData\chocolatey\bin\rclone.exe',
+                  'C:\Tools\rclone\rclone.exe'
+              )
+              foreach ($c in $candidates) {
+                  if (Test-Path -LiteralPath $c) { return $c }
+              }
+              throw 'rclone.exe not found on system.'
+          }
+
+          function Get-RcloneConfPath {
+              $appData = [Environment]::GetFolderPath('ApplicationData')
+              if (-not $appData) { $appData = 'C:\Users\runneradmin\AppData\Roaming' }
+              return (Join-Path $appData 'rclone\rclone.conf')
+          }
+
+          function Get-RcloneRemote {
+              $rclone = Get-RclonePath
+              $conf = Get-RcloneConfPath
+              $prevEap = $ErrorActionPreference
+              $ErrorActionPreference = 'Continue'
+              $lines = & $rclone listremotes --config $conf 2>$null
+              $rc = $LASTEXITCODE
+              $ErrorActionPreference = $prevEap
+              if ($rc -eq 0 -and $lines) {
+                  $clean = @($lines | ForEach-Object { ([string]$_).Trim().TrimEnd(':') } | Where-Object { $_ -ne '' })
+                  $preferred = $clean | Where-Object { $_ -match 'gdrive|google|drive' } | Select-Object -First 1
+                  if ($preferred) { return $preferred }
+                  if ($clean.Count -gt 0) { return $clean[0] }
+              }
+              if (Test-Path -LiteralPath $conf) {
+                  $raw = Get-Content -LiteralPath $conf -ErrorAction SilentlyContinue
+                  foreach ($l in $raw) {
+                      if ($l -match '^\s*\[([^\]]+)\]\s*$') {
+                          return $Matches[1].Trim()
+                      }
+                  }
+              }
+              throw "No rclone remote found in $conf"
+          }
+
+          function Sleep-Poll {
+              param([int]$Seconds = 0)
+              if ($Seconds -le 0) {
+                  try {
+                      $cfg = Get-RelayConfig
+                      $Seconds = [int]$cfg.poll_sec
+                  } catch {
+                      $Seconds = 4
+                  }
+              }
+              if ($Seconds -lt 1) { $Seconds = 4 }
+              Start-Sleep -Seconds $Seconds
+          }
+
+          function Invoke-Gh {
+              param(
+                  [Parameter(Mandatory = $true)][string[]]$GhArgs,
+                  [int]$MaxRetries = 6,
+                  [switch]$AllowFailure
+              )
+              if ($env:GH_PAT -and -not $env:GH_TOKEN) {
+                  $env:GH_TOKEN = $env:GH_PAT
+              }
+              $ghExe = 'gh.exe'
+              $cmd = Get-Command 'gh.exe' -ErrorAction SilentlyContinue
+              if ($cmd) { $ghExe = $cmd.Source }
+
+              $attempt = 0
+              while ($true) {
+                  $attempt++
+                  $prevEap = $ErrorActionPreference
+                  $ErrorActionPreference = 'Continue'
+                  $out = & $ghExe @GhArgs 2>&1
+                  $exitCode = $LASTEXITCODE
+                  $ErrorActionPreference = $prevEap
+
+                  $text = (($out | ForEach-Object { [string]$_ }) -join "`n").Trim()
+                  if ($exitCode -eq 0) {
+                      return $text
+                  }
+
+                  $isTransient = ($text -match '403|429|500|502|503|504|rate limit|secondary rate|timeout|timed out|EOF|connection|reset|TLS')
+                  if ($attempt -ge $MaxRetries -or (-not $isTransient -and $attempt -ge 2)) {
+                      if ($AllowFailure) {
+                          return $null
+                      }
+                      throw "gh command failed after $attempt attempt(s) (exit=$exitCode): $text"
+                  }
+                  $jitter = Get-Random -Minimum 1 -Maximum 4
+                  $delay = [Math]::Min(60, [Math]::Pow(2, $attempt) + $jitter)
+                  Write-RelayLog "Invoke-Gh retry $attempt/$MaxRetries after ${delay}s: $text" 'WARN'
+                  Start-Sleep -Seconds $delay
+              }
+          }
+
+          function Ensure-VaultRelease {
+              $cfg = Get-RelayConfig
+              $exists = Invoke-Gh -GhArgs @('release', 'view', $cfg.release_tag, '--repo', $cfg.vault_repo, '--json', 'tagName') -AllowFailure
+              if (-not $exists) {
+                  Write-RelayLog "Creating vault release $($cfg.release_tag) in $($cfg.vault_repo)..."
+                  [void](Invoke-Gh -GhArgs @('release', 'create', $cfg.release_tag, '--repo', $cfg.vault_repo, '--title', $cfg.release_tag, '--notes', 'Automated 24/7 studio state vault'))
+              }
+          }
+
+          function Get-ReleaseAssets {
+              $cfg = Get-RelayConfig
+              $raw = Invoke-Gh -GhArgs @('api', "repos/$($cfg.vault_repo)/releases/tags/$($cfg.release_tag)") -AllowFailure
+              if (-not $raw) { return @() }
+              $obj = $raw | ConvertFrom-Json
+              if ($null -eq $obj.assets) { return @() }
+              return @($obj.assets)
+          }
+
+          function Publish-State {
+              param([Parameter(Mandatory = $true)][string]$ArchivePath)
+              $cfg = Get-RelayConfig
+              Ensure-VaultRelease
+              $stageDir = 'C:\Persist\control\upload_stage'
+              if (-not (Test-Path -LiteralPath $stageDir)) {
+                  New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+              }
+              $targetPath = Join-Path $stageDir $cfg.state_file
+              if ($ArchivePath -ne $targetPath) {
+                  Copy-Item -LiteralPath $ArchivePath -Destination $targetPath -Force
+              }
+              Write-RelayLog "Uploading encrypted state $($cfg.state_file) to $($cfg.vault_repo)..."
+              [void](Invoke-Gh -GhArgs @('release', 'upload', $cfg.release_tag, $targetPath, '--repo', $cfg.vault_repo, '--clobber'))
+              Write-RelayLog "Uploaded $($cfg.state_file) successfully."
+          }
+
+          function Send-Marker {
+              param(
+                  [Parameter(Mandatory = $true)][string]$MarkerName,
+                  [hashtable]$Data = @{}
+              )
+              $cfg = Get-RelayConfig
+              Ensure-VaultRelease
+              if (-not $Data.ContainsKey('ts')) {
+                  $Data['ts'] = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+              }
+              if (-not $Data.ContainsKey('repo')) {
+                  $Data['repo'] = $cfg.this_repo
+              }
+              if (-not $Data.ContainsKey('run_id')) {
+                  $Data['run_id'] = $cfg.gh_run_id
+              }
+              $stageDir = 'C:\Persist\control\marker_stage'
+              if (-not (Test-Path -LiteralPath $stageDir)) {
+                  New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+              }
+              $markerPath = Join-Path $stageDir $MarkerName
+              $json = ConvertTo-Json -InputObject $Data -Depth 6
+              Write-Utf8NoBom -Path $markerPath -Content $json
+              [void](Invoke-Gh -GhArgs @('release', 'upload', $cfg.release_tag, $markerPath, '--repo', $cfg.vault_repo, '--clobber'))
+              Write-RelayLog "Marker sent: $MarkerName"
+          }
+
+          function Get-Marker {
+              param([Parameter(Mandatory = $true)][string]$MarkerName)
+              $cfg = Get-RelayConfig
+              $assets = Get-ReleaseAssets
+              $hit = $assets | Where-Object { $_.name -eq $MarkerName } | Select-Object -First 1
+              if (-not $hit) { return $null }
+              $dlDir = 'C:\Persist\control\marker_dl'
+              if (-not (Test-Path -LiteralPath $dlDir)) {
+                  New-Item -ItemType Directory -Path $dlDir -Force | Out-Null
+              }
+              $localFile = Join-Path $dlDir $MarkerName
+              if (Test-Path -LiteralPath $localFile) {
+                  Remove-Item -LiteralPath $localFile -Force -ErrorAction SilentlyContinue
+              }
+              $res = Invoke-Gh -GhArgs @('release', 'download', $cfg.release_tag, '--repo', $cfg.vault_repo, '--pattern', $MarkerName, '--dir', $dlDir, '--clobber') -AllowFailure
+              if ($null -eq $res -or -not (Test-Path -LiteralPath $localFile)) {
+                  return $null
+              }
+              $raw = [System.IO.File]::ReadAllText($localFile).TrimStart([char]0xFEFF).Trim()
+              if (-not $raw) { return @{ raw = ''; updated_at = $hit.updated_at } }
+              try {
+                  $parsed = $raw | ConvertFrom-Json
+                  return $parsed
+              } catch {
+                  return @{ raw = $raw; updated_at = $hit.updated_at }
+              }
+          }
+
+          function Remove-Marker {
+              param([Parameter(Mandatory = $true)][string]$MarkerName)
+              $cfg = Get-RelayConfig
+              $assets = Get-ReleaseAssets
+              $hit = $assets | Where-Object { $_.name -eq $MarkerName } | Select-Object -First 1
+              if (-not $hit) { return }
+              [void](Invoke-Gh -GhArgs @('release', 'delete-asset', $cfg.release_tag, $MarkerName, '--repo', $cfg.vault_repo, '--yes') -AllowFailure)
+              Write-RelayLog "Marker removed: $MarkerName"
+          }
+
+          function Get-TailscaleExe {
+              $cmd = Get-Command 'tailscale.exe' -ErrorAction SilentlyContinue
+              if ($cmd) { return $cmd.Source }
+              $candidates = @(
+                  'C:\Program Files\Tailscale\tailscale.exe',
+                  'C:\Program Files (x86)\Tailscale\tailscale.exe'
+              )
+              foreach ($c in $candidates) {
+                  if (Test-Path -LiteralPath $c) { return $c }
+              }
+              throw 'tailscale.exe not found.'
+          }
+
+          function Get-TailscaleIP {
+              $tsExe = Get-TailscaleExe
+              $prevEap = $ErrorActionPreference
+              $ErrorActionPreference = 'Continue'
+              $out = & $tsExe ip -4 2>$null
+              $rc = $LASTEXITCODE
+              $ErrorActionPreference = $prevEap
+              if ($rc -eq 0 -and $out) {
+                  $ip = ([string]($out | Select-Object -First 1)).Trim()
+                  if ($ip -match '^100\.\d+\.\d+\.\d+$') {
+                      return $ip
+                  }
+              }
+              return $null
+          }
+
+          function Start-TailscaleNow {
+              $cfg = Get-RelayConfig
+              $tsExe = Get-TailscaleExe
+              $svc = Get-Service -Name 'Tailscale' -ErrorAction SilentlyContinue
+              if ($svc) {
+                  Set-Service -Name 'Tailscale' -StartupType Automatic -ErrorAction SilentlyContinue
+                  if ($svc.Status -ne 'Running') {
+                      Start-Service -Name 'Tailscale'
+                  }
+              }
+              Start-Sleep -Seconds 3
+
+              $authKey = [string]$env:TS_AUTHKEY
+              if (-not $authKey) { throw 'TS_AUTHKEY is empty.' }
+
+              $connected = $false
+              for ($i = 1; $i -le 4; $i++) {
+                  $prevEap = $ErrorActionPreference
+                  $ErrorActionPreference = 'Continue'
+                  $out = & $tsExe up "--authkey=$authKey" "--hostname=$($cfg.ts_hostname)" '--accept-dns=false' '--reset' 2>&1
+                  $rc = $LASTEXITCODE
+                  $ErrorActionPreference = $prevEap
+                  if ($rc -eq 0) {
+                      $connected = $true
+                      break
+                  }
+                  Write-RelayLog "tailscale up attempt $i failed ($rc): $out" 'WARN'
+                  Start-Sleep -Seconds 4
+              }
+              if (-not $connected) {
+                  throw 'Failed to bring Tailscale up.'
+              }
+
+              $tsIp = $null
+              for ($w = 1; $w -le 15; $w++) {
+                  $tsIp = Get-TailscaleIP
+                  if ($tsIp) { break }
+                  Start-Sleep -Seconds 2
+              }
+              if (-not $tsIp) {
+                  throw 'Tailscale came up but no 100.x IPv4 address was assigned.'
+              }
+              Write-Utf8NoBom -Path 'C:\Persist\control\ts-ip.txt' -Content $tsIp
+              Write-Utf8NoBom -Path 'C:\Persist\control\tailscale-ready.flag' -Content ((Get-Date).ToUniversalTime().ToString('o'))
+              Write-RelayLog "Tailscale online: $($cfg.ts_hostname) -> $tsIp"
+              return $tsIp
+          }
+
+          function Stop-TailscaleNow {
+              Write-RelayLog 'Stopping and deregistering Tailscale node...'
+              try {
+                  $tsExe = Get-TailscaleExe
+                  $prevEap = $ErrorActionPreference
+                  $ErrorActionPreference = 'Continue'
+                  & $tsExe down 2>$null | Out-Null
+                  & $tsExe logout 2>$null | Out-Null
+                  $ErrorActionPreference = $prevEap
+              } catch {
+              }
+              $svc = Get-Service -Name 'Tailscale' -ErrorAction SilentlyContinue
+              if ($svc -and $svc.Status -ne 'Stopped') {
+                  Stop-Service -Name 'Tailscale' -Force -ErrorAction SilentlyContinue
+              }
+              Remove-Item -LiteralPath 'C:\Persist\control\tailscale-ready.flag' -Force -ErrorAction SilentlyContinue
+              Remove-Item -LiteralPath 'C:\Persist\control\ts-ip.txt' -Force -ErrorAction SilentlyContinue
+              Write-RelayLog 'Tailscale stopped and logged out.'
+          }
+
+          function Prepare-ChromeProfile {
+              param([string]$ProfileRoot = 'W:\Profiles\ChromeData')
+              if (-not (Test-Path -LiteralPath $ProfileRoot)) {
+                  New-Item -ItemType Directory -Path $ProfileRoot -Force | Out-Null
+              }
+              $lockNames = @('SingletonLock', 'SingletonCookie', 'SingletonSocket', 'Lockfile', 'LOCK')
+              foreach ($ln in $lockNames) {
+                  $p = Join-Path $ProfileRoot $ln
+                  if (Test-Path -LiteralPath $p) {
+                      Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+                  }
+              }
+              Get-ChildItem -LiteralPath $ProfileRoot -Filter 'Singleton*' -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                  Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+              }
+
+              $prefPath = Join-Path $ProfileRoot 'Default\Preferences'
+              if (Test-Path -LiteralPath $prefPath) {
+                  try {
+                      $raw = [System.IO.File]::ReadAllText($prefPath).TrimStart([char]0xFEFF)
+                      if ($raw) {
+                          $json = $raw | ConvertFrom-Json
+                          if ($null -eq $json.profile) {
+                              $json | Add-Member -MemberType NoteProperty -Name 'profile' -Value ([PSCustomObject]@{}) -Force
+                          }
+                          $json.profile | Add-Member -MemberType NoteProperty -Name 'exit_type' -Value 'Normal' -Force
+                          $json.profile | Add-Member -MemberType NoteProperty -Name 'exited_cleanly' -Value $true -Force
+                          $updated = ConvertTo-Json -InputObject $json -Depth 32
+                          Write-Utf8NoBom -Path $prefPath -Content $updated
+                      }
+                  } catch {
+                      Write-RelayLog "Prepare-ChromeProfile failed to patch Preferences: $_" 'WARN'
+                  }
+              }
+          }
+
+          function Ensure-ConsoleSession {
+              $prevEap = $ErrorActionPreference
+              $ErrorActionPreference = 'Continue'
+              $qOut = & quser.exe 2>&1
+              $ErrorActionPreference = $prevEap
+              foreach ($line in $qOut) {
+                  $s = [string]$line
+                  if ($s -match '^\s*>?(\S+)\s+(?:(\S+)\s+)?(\d+)\s+(Active|Disc)\b') {
+                      $user = $Matches[1]
+                      $id = $Matches[3]
+                      $state = $Matches[4]
+                      if ($user -ieq 'runneradmin' -and $state -ieq 'Disc') {
+                          Write-RelayLog "Re-attaching disconnected session $id ($user) to console..."
+                          $prev2 = $ErrorActionPreference
+                          $ErrorActionPreference = 'Continue'
+                          & tscon.exe $id /dest:console 2>&1 | Out-Null
+                          $ErrorActionPreference = $prev2
+                      }
+                  }
+              }
+          }
+
+          function Invoke-InUserSession {
+              param(
+                  [Parameter(Mandatory = $true)][string]$TaskName,
+                  [Parameter(Mandatory = $true)][string]$Exe,
+                  [string]$Arguments = '',
+                  [switch]$Wait,
+                  [int]$TimeoutSec = 120
+              )
+              Ensure-ConsoleSession
+              $userId = "$env:USERDOMAIN\$env:USERNAME"
+              if (-not $env:USERDOMAIN) { $userId = $env:USERNAME }
+
+              $action = New-ScheduledTaskAction -Execute $Exe -Argument $Arguments
+              $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 12) -MultipleInstances Parallel
+
+              $launched = $false
+              try {
+                  $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Highest
+                  Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+                  Start-ScheduledTask -TaskName $TaskName
+                  $launched = $true
+              } catch {
+                  Write-RelayLog "Interactive scheduled task '$TaskName' failed, attempting password logon: $_" 'WARN'
+              }
+
+              if (-not $launched -and $env:RDP_PASSWORD) {
+                  try {
+                      Register-ScheduledTask -TaskName $TaskName -Action $action -User $userId -Password $env:RDP_PASSWORD -RunLevel Highest -Settings $settings -Force | Out-Null
+                      Start-ScheduledTask -TaskName $TaskName
+                      $launched = $true
+                  } catch {
+                      Write-RelayLog "Password scheduled task '$TaskName' failed: $_" 'WARN'
+                  }
+              }
+
+              if (-not $launched) {
+                  $cmdLine = if ($Arguments) { "`"$Exe`" $Arguments" } else { "`"$Exe`"" }
+                  $wmiRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmdLine }
+                  if ($wmiRes.ReturnValue -ne 0) {
+                      throw "Failed to launch '$TaskName' in user session (Win32_Process code=$($wmiRes.ReturnValue))."
+                  }
+                  return
+              }
+
+              if ($Wait) {
+                  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                  while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
+                      $t = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+                      if (-not $t -or $t.State -ne 'Running') { break }
+                      Start-Sleep -Seconds 1
+                  }
+              }
+          }
+
+          function Start-Detached {
+              param(
+                  [Parameter(Mandatory = $true)][string]$TaskName,
+                  [Parameter(Mandatory = $true)][string]$Exe,
+                  [string]$Arguments = '',
+                  [switch]$AsSystem
+              )
+              $action = New-ScheduledTaskAction -Execute $Exe -Argument $Arguments
+              $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 12) -MultipleInstances Parallel
+              if ($AsSystem) {
+                  $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+                  Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+                  Start-ScheduledTask -TaskName $TaskName
+              } else {
+                  $cmdLine = if ($Arguments) { "`"$Exe`" $Arguments" } else { "`"$Exe`"" }
+                  $wmiRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmdLine }
+                  if ($wmiRes.ReturnValue -ne 0) {
+                      Invoke-InUserSession -TaskName $TaskName -Exe $Exe -Arguments $Arguments
+                  }
+              }
+          }
+
+          function Wait-RcloneFlush {
+              param([int]$TimeoutSec = 120)
+              Write-RelayLog 'Waiting for rclone VFS write-back queue to flush...'
+              $sw = [System.Diagnostics.Stopwatch]::StartNew()
+              while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
+                  try {
+                      $resp = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:5572/vfs/queue' -ContentType 'application/json' -Body '{}' -TimeoutSec 5
+                      $qCount = 0
+                      if ($resp -and $resp.queue) {
+                          $qCount = @($resp.queue).Count
+                      }
+                      if ($qCount -eq 0) {
+                          Write-RelayLog 'rclone VFS queue is empty and flushed.'
+                          return $true
+                      }
+                      Write-RelayLog "rclone VFS queue still has $qCount item(s)..."
+                  } catch {
+                      Write-RelayLog "Wait-RcloneFlush RC poll warning: $_" 'WARN'
+                      return $false
+                  }
+                  Start-Sleep -Seconds 2
+              }
+              Write-RelayLog "Wait-RcloneFlush timed out after ${TimeoutSec}s." 'WARN'
+              return $false
+          }
+
+          function New-Snapshot {
+              param(
+                  [string]$DriveLetter = 'W',
+                  [string]$MountDir = 'C:\ShadowW'
+              )
+              $vssSvc = Get-Service -Name 'vss' -ErrorAction SilentlyContinue
+              if ($vssSvc -and $vssSvc.Status -ne 'Running') {
+                  Start-Service -Name 'vss' -ErrorAction SilentlyContinue
+              }
+              if (Test-Path -LiteralPath $MountDir) {
+                  $prevEap = $ErrorActionPreference
+                  $ErrorActionPreference = 'Continue'
+                  & cmd.exe /c "rmdir `"$MountDir`"" 2>$null | Out-Null
+                  $ErrorActionPreference = $prevEap
+                  if (Test-Path -LiteralPath $MountDir) {
+                      throw "Mount directory $MountDir already exists and could not be removed."
+                  }
+              }
+
+              $volume = "${DriveLetter}:\"
+              $shadowClass = [wmiclass]'Win32_ShadowCopy'
+              $res = $shadowClass.Create($volume, 'ClientAccessible')
+              if ($res.ReturnValue -ne 0) {
+                  throw "Win32_ShadowCopy.Create failed with return code $($res.ReturnValue)"
+              }
+              $shadowId = $res.ShadowID
+              $shadow = Get-CimInstance -ClassName Win32_ShadowCopy -Filter "ID='$shadowId'"
+              if (-not $shadow) {
+                  throw "Created shadow copy $shadowId could not be queried."
+              }
+              $deviceRoot = $shadow.DeviceObject.TrimEnd('\') + '\'
+              $prevEap2 = $ErrorActionPreference
+              $ErrorActionPreference = 'Continue'
+              $mkOut = & cmd.exe /c "mklink /D `"$MountDir`" `"$deviceRoot`"" 2>&1
+              $mkRc = $LASTEXITCODE
+              $ErrorActionPreference = $prevEap2
+              if ($mkRc -ne 0) {
+                  try { Remove-CimInstance -InputObject $shadow -ErrorAction SilentlyContinue } catch {}
+                  throw "mklink /D $MountDir failed ($mkRc): $mkOut"
+              }
+              Write-RelayLog "VSS snapshot created and linked at $MountDir -> $deviceRoot"
+              return [PSCustomObject]@{
+                  ShadowId   = $shadowId
+                  MountDir   = $MountDir
+                  DeviceRoot = $deviceRoot
+              }
+          }
+
+          function Remove-Snapshot {
+              param($SnapshotInfo)
+              if (-not $SnapshotInfo) { return }
+              if ($SnapshotInfo.MountDir -and (Test-Path -LiteralPath $SnapshotInfo.MountDir)) {
+                  $prevEap = $ErrorActionPreference
+                  $ErrorActionPreference = 'Continue'
+                  & cmd.exe /c "rmdir `"$($SnapshotInfo.MountDir)`"" 2>$null | Out-Null
+                  $ErrorActionPreference = $prevEap
+              }
+              if ($SnapshotInfo.ShadowId) {
+                  try {
+                      $s = Get-CimInstance -ClassName Win32_ShadowCopy -Filter "ID='$($SnapshotInfo.ShadowId)'" -ErrorAction SilentlyContinue
+                      if ($s) {
+                          Remove-CimInstance -InputObject $s -ErrorAction SilentlyContinue
+                      }
+                  } catch {
+                  }
+              }
+              Write-RelayLog 'VSS snapshot cleaned up.'
+          }
+
+          function Invoke-FinalSync {
+              Write-RelayLog 'Starting final VSS snapshot sync from W:\ to G:\...'
+              $snap = $null
+              try {
+                  try {
+                      $snap = New-Snapshot -DriveLetter 'W' -MountDir 'C:\ShadowW'
+                  } catch {
+                      Write-RelayLog "VSS snapshot failed, falling back to live W:\ sync: $_" 'WARN'
+                      $snap = $null
+                  }
+
+                  $srcRoot = if ($snap) { $snap.MountDir } else { 'W:' }
+                  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\Persist\scripts\sync-profiles.ps1' -Direction up -SourceRoot $srcRoot -Force
+                  if ($LASTEXITCODE -ne 0) {
+                      Write-RelayLog "Final sync-profiles exited with code $LASTEXITCODE" 'WARN'
+                  }
+              } finally {
+                  if ($snap) {
+                      Remove-Snapshot -SnapshotInfo $snap
+                  }
+              }
+
+              [void](Wait-RcloneFlush -TimeoutSec 120)
+              Write-Utf8NoBom -Path 'C:\Persist\control\sync.pause' -Content ((Get-Date).ToUniversalTime().ToString('o'))
+              Write-RelayLog 'Final sync complete and sync.pause created.'
+          }
+
+          function Ensure-JunctionLink {
+              param(
+                  [Parameter(Mandatory = $true)][string]$LinkPath,
+                  [Parameter(Mandatory = $true)][string]$TargetPath
+              )
+              if (-not (Test-Path -LiteralPath $TargetPath)) {
+                  New-Item -ItemType Directory -Path $TargetPath -Force | Out-Null
+              }
+              $parent = Split-Path -Parent $LinkPath
+              if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+                  New-Item -ItemType Directory -Path $parent -Force | Out-Null
+              }
+
+              if (Test-Path -LiteralPath $LinkPath) {
+                  $item = Get-Item -LiteralPath $LinkPath -Force
+                  $isReparse = ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
+                  if ($isReparse) {
+                      $prevEap = $ErrorActionPreference
+                      $ErrorActionPreference = 'Continue'
+                      & cmd.exe /c "rmdir `"$LinkPath`"" 2>$null | Out-Null
+                      $ErrorActionPreference = $prevEap
+                  } else {
+                      $prevEap2 = $ErrorActionPreference
+                      $ErrorActionPreference = 'Continue'
+                      & robocopy.exe $LinkPath $TargetPath /E /XC /XN /XO /R:1 /W:1 | Out-Null
+                      $ErrorActionPreference = $prevEap2
+                      Remove-Item -LiteralPath $LinkPath -Recurse -Force
+                  }
+              }
+
+              $prevEap3 = $ErrorActionPreference
+              $ErrorActionPreference = 'Continue'
+              $mkOut = & cmd.exe /c "mklink /J `"$LinkPath`" `"$TargetPath`"" 2>&1
+              $mkRc = $LASTEXITCODE
+              $ErrorActionPreference = $prevEap3
+              if ($mkRc -ne 0) {
+                  throw "mklink /J '$LinkPath' -> '$TargetPath' failed ($mkRc): $mkOut"
+              }
+              Write-RelayLog "Junction created: $LinkPath -> $TargetPath"
+          }
+
+          function Find-TikTokStudioExe {
+              $candidates = @(
+                  'C:\Program Files\TikTok LIVE Studio\TikTok LIVE Studio.exe',
+                  'C:\Program Files (x86)\TikTok LIVE Studio\TikTok LIVE Studio.exe',
+                  'C:\Users\runneradmin\AppData\Local\Programs\TikTok LIVE Studio\TikTok LIVE Studio.exe'
+              )
+              foreach ($c in $candidates) {
+                  if (Test-Path -LiteralPath $c) { return $c }
+              }
+              foreach ($regPath in @(
+                  'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                  'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                  'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+              )) {
+                  $hits = Get-ItemProperty -Path $regPath -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like '*TikTok LIVE Studio*' }
+                  foreach ($h in $hits) {
+                      if ($h.InstallLocation) {
+                          $exe = Join-Path $h.InstallLocation 'TikTok LIVE Studio.exe'
+                          if (Test-Path -LiteralPath $exe) { return $exe }
+                      }
+                      if ($h.DisplayIcon) {
+                          $iconExe = ([string]$h.DisplayIcon).Split(',')[0].Trim('"')
+                          if ((Test-Path -LiteralPath $iconExe) -and $iconExe -like '*.exe') { return $iconExe }
+                      }
+                  }
+              }
+              return $null
+          }
+          '@
+          [System.IO.File]::WriteAllText('C:\Persist\scripts\lib.ps1', $libScript, $utf8NoBom)
+
+          $daemonScript = @'
+          $ErrorActionPreference = 'Continue'
+          . 'C:\Persist\scripts\lib.ps1'
+
+          $memCs = '
+          using System;
+          using System.Runtime.InteropServices;
+          public static class MemHelper {
+              [DllImport("psapi.dll", SetLastError = true)]
+              public static extern bool EmptyWorkingSet(IntPtr hProcess);
+          }
+          '
+          try {
+              Add-Type -TypeDefinition $memCs -Language CSharp -ErrorAction Stop
+          } catch {
+              Write-RelayLog "Daemon Add-Type warning: $_" 'WARN' 'C:\Persist\logs\daemon.log'
+          }
+
+          Write-RelayLog 'SYSTEM daemon started.' 'INFO' 'C:\Persist\logs\daemon.log'
+          $lastTrim = [DateTime]::MinValue
+          $lastSpaceCheck = [DateTime]::MinValue
+
+          while (-not (Test-Path -LiteralPath 'C:\Persist\control\shutdown.flag')) {
+              try {
+                  Ensure-ConsoleSession
+              } catch {
+                  Write-RelayLog "Ensure-ConsoleSession error: $_" 'WARN' 'C:\Persist\logs\daemon.log'
+              }
+
+              try {
+                  foreach ($svcName in @('AudioEndpointBuilder', 'Audiosrv')) {
+                      $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+                      if ($svc) {
+                          if ($svc.StartType -ne 'Automatic') {
+                              Set-Service -Name $svcName -StartupType Automatic -ErrorAction SilentlyContinue
+                          }
+                          if ($svc.Status -ne 'Running') {
+                              Start-Service -Name $svcName -ErrorAction SilentlyContinue
+                          }
+                      }
+                  }
+              } catch {
+              }
+
+              try {
+                  foreach ($pname in @('TikTok LIVE Studio', 'rclone', 'audiodg')) {
+                      Get-Process -Name $pname -ErrorAction SilentlyContinue | ForEach-Object {
+                          try {
+                              if ($_.PriorityClass -ne [System.Diagnostics.ProcessPriorityClass]::AboveNormal) {
+                                  $_.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::AboveNormal
+                              }
+                          } catch {
+                          }
+                      }
+                  }
+              } catch {
+              }
+
+              $now = [DateTime]::UtcNow
+              if (($now - $lastTrim).TotalSeconds -ge 60) {
+                  $lastTrim = $now
+                  try {
+                      $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue
+                      $freePct = 100
+                      if ($os -and $os.TotalVisibleMemorySize -gt 0) {
+                          $freePct = [Math]::Round(($os.FreePhysicalMemory / $os.TotalVisibleMemorySize) * 100, 1)
+                      }
+                      $thresholdMb = if ($freePct -lt 30) { 150 } else { 400 }
+                      Get-Process -ErrorAction SilentlyContinue | Where-Object {
+                          $_.WorkingSet64 -gt ($thresholdMb * 1MB) -and $_.ProcessName -notin @('Idle', 'System', 'Registry', 'Memory Compression', 'rclone', 'audiodg', 'TikTok LIVE Studio')
+                      } | ForEach-Object {
+                          try {
+                              [void][MemHelper]::EmptyWorkingSet($_.Handle)
+                          } catch {
+                          }
+                      }
+                  } catch {
+                  }
+              }
+
+              if (($now - $lastSpaceCheck).TotalSeconds -ge 30) {
+                  $lastSpaceCheck = $now
+                  try {
+                      $cDrive = Get-PSDrive -Name C -ErrorAction SilentlyContinue
+                      if ($cDrive -and $cDrive.Free -lt 6GB) {
+                          $freeGb = [Math]::Round($cDrive.Free / 1GB, 2)
+                          Write-RelayLog "Low disk space on C:\ (${freeGb} GB < 6 GB). Running cleanup..." 'WARN' 'C:\Persist\logs\daemon.log'
+                          try {
+                              Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:5572/vfs/forget' -TimeoutSec 3 | Out-Null
+                              Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:5572/core/gc' -TimeoutSec 3 | Out-Null
+                          } catch {
+                          }
+                          $cutoff = (Get-Date).AddMinutes(-20)
+                          foreach ($tmpDir in @('W:\Temp', 'C:\Windows\Temp', 'C:\Users\runneradmin\AppData\Local\Temp')) {
+                              if (Test-Path -LiteralPath $tmpDir) {
+                                  Get-ChildItem -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue |
+                                      Where-Object { -not $_.PSIsContainer -and $_.LastWriteTime -lt $cutoff } |
+                                      ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+                              }
+                          }
+                          if (Test-Path -LiteralPath 'C:\RcloneCache\vfs') {
+                              Get-ChildItem -LiteralPath 'C:\RcloneCache\vfs' -Recurse -File -ErrorAction SilentlyContinue |
+                                  Sort-Object LastAccessTime |
+                                  Select-Object -First 25 |
+                                  ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+                          }
+                      }
+                  } catch {
+                  }
+              }
+
+              Start-Sleep -Seconds 5
+          }
+          Write-RelayLog 'SYSTEM daemon exiting on shutdown.flag.' 'INFO' 'C:\Persist\logs\daemon.log'
+          '@
+          [System.IO.File]::WriteAllText('C:\Persist\scripts\daemon.ps1', $daemonScript, $utf8NoBom)
+
+          $mountScript = @'
+          $ErrorActionPreference = 'Continue'
+          . 'C:\Persist\scripts\lib.ps1'
+
+          $logFile = 'C:\Persist\logs\mount-gdrive.log'
+          $rcloneExe = Get-RclonePath
+          $confPath = Get-RcloneConfPath
+          $remote = Get-RcloneRemote
+
+          if (-not (Test-Path -LiteralPath 'C:\RcloneCache')) {
+              New-Item -ItemType Directory -Path 'C:\RcloneCache' -Force | Out-Null
+          }
+
+          Write-RelayLog "Starting rclone G: mount supervisor for remote '$remote'..." 'INFO' $logFile
+
+          while (-not (Test-Path -LiteralPath 'C:\Persist\control\shutdown.flag')) {
+              $args = @(
+                  'mount',
+                  "${remote}:",
+                  'G:',
+                  '--config', $confPath,
+                  '--vfs-cache-mode', 'full',
+                  '--vfs-cache-max-size', '15G',
+                  '--vfs-write-back', '5s',
+                  '--buffer-size', '128M',
+                  '--vfs-cache-dir', 'C:\RcloneCache',
+                  '--vfs-cache-min-free-space', '10G',
+                  '--dir-cache-time', '72h',
+                  '--vfs-cache-max-age', '12h',
+                  '--poll-interval', '1m',
+                  '--drive-chunk-size', '128M',
+                  '--network-mode',
+                  '--volname', 'GDrive',
+                  '--rc',
+                  '--rc-addr', '127.0.0.1:5572',
+                  '--rc-no-auth',
+                  '--log-file', 'C:\Persist\logs\rclone-mount.log',
+                  '--log-level', 'INFO'
+              )
+
+              Write-RelayLog 'Launching rclone mount G:...' 'INFO' $logFile
+              $proc = Start-Process -FilePath $rcloneExe -ArgumentList $args -PassThru -WindowStyle Hidden
+              while (-not $proc.HasExited) {
+                  if (Test-Path -LiteralPath 'C:\Persist\control\shutdown.flag') {
+                      Write-RelayLog 'shutdown.flag detected; flushing and stopping rclone mount...' 'INFO' $logFile
+                      try { Wait-RcloneFlush -TimeoutSec 30 | Out-Null } catch {}
+                      try { $proc.Kill() } catch {}
+                      break
+                  }
+                  Start-Sleep -Seconds 2
+              }
+              if (Test-Path -LiteralPath 'C:\Persist\control\shutdown.flag') {
+                  break
+              }
+              Write-RelayLog "rclone mount exited with code $($proc.ExitCode); restarting in 3s..." 'WARN' $logFile
+              Start-Sleep -Seconds 3
+          }
+          Write-RelayLog 'mount-gdrive.ps1 supervisor stopped.' 'INFO' $logFile
+          '@
+          [System.IO.File]::WriteAllText('C:\Persist\scripts\mount-gdrive.ps1', $mountScript, $utf8NoBom)
+
+          $syncProfilesScript = @'
+          param(
+              [Parameter(Mandatory = $true)][ValidateSet('down', 'up')][string]$Direction,
+              [string]$SourceRoot = 'W:',
+              [switch]$Force
+          )
+          $ErrorActionPreference = 'Stop'
+          . 'C:\Persist\scripts\lib.ps1'
+
+          $cfg = Get-RelayConfig
+          $sub = $cfg.profile_subdir
+          $rcloneExe = Get-RclonePath
+          $excludesFile = 'C:\Persist\config\rclone-excludes.txt'
+
+          if (-not (Test-Path -LiteralPath 'G:\')) {
+              throw 'G:\ is not mounted; cannot sync profiles.'
+          }
+
+          $createdNew = $false
+          $mutex = New-Object System.Threading.Mutex($false, 'Global\WinRelaySyncMutex', [ref]$createdNew)
+          $acquired = $false
+          try {
+              $acquired = $mutex.WaitOne([TimeSpan]::FromSeconds(90))
+              if (-not $acquired) {
+                  Write-RelayLog 'sync-profiles skipped: another sync holds mutex.' 'WARN'
+                  exit 0
+              }
+
+              $gProfiles = "G:\WinStudio\Profiles\$sub"
+              $gRam = "G:\WinStudio\RAM\$sub"
+              $wProfiles = Join-Path $SourceRoot 'Profiles'
+              $wRam = Join-Path $SourceRoot 'RAM'
+
+              if ($Direction -eq 'down') {
+                  foreach ($d in @(
+                      'W:\Profiles',
+                      'W:\Profiles\ChromeData',
+                      'W:\Profiles\TikTokStudio',
+                      'W:\Profiles\TikTokStudio\Roaming',
+                      'W:\Profiles\TikTokStudio\Local',
+                      'W:\Profiles\TelegramData',
+                      'W:\RAM',
+                      'W:\RAM\ChromeCache',
+                      'W:\Temp',
+                      $gProfiles,
+                      $gRam
+                  )) {
+                      if (-not (Test-Path -LiteralPath $d)) {
+                          New-Item -ItemType Directory -Path $d -Force | Out-Null
+                      }
+                  }
+
+                  $hasRemoteProfiles = @(Get-ChildItem -LiteralPath $gProfiles -Force -ErrorAction SilentlyContinue).Count -gt 0
+                  if ($hasRemoteProfiles) {
+                      Write-RelayLog "Restoring $gProfiles -> W:\Profiles..."
+                      $prevEap = $ErrorActionPreference
+                      $ErrorActionPreference = 'Continue'
+                      & $rcloneExe sync $gProfiles 'W:\Profiles' '--max-delete' '500' '--exclude-from' $excludesFile '--transfers' '8' '--checkers' '8'
+                      $rc1 = $LASTEXITCODE
+                      $ErrorActionPreference = $prevEap
+                      if ($rc1 -ne 0) {
+                          throw "rclone sync down (Profiles) failed with code $rc1"
+                      }
+                  } else {
+                      Write-RelayLog "Remote $gProfiles is empty; initializing clean W:\Profiles."
+                  }
+
+                  $hasRemoteRam = @(Get-ChildItem -LiteralPath $gRam -Force -ErrorAction SilentlyContinue).Count -gt 0
+                  if ($hasRemoteRam) {
+                      Write-RelayLog "Restoring $gRam -> W:\RAM..."
+                      $prevEap2 = $ErrorActionPreference
+                      $ErrorActionPreference = 'Continue'
+                      & $rcloneExe sync $gRam 'W:\RAM' '--max-delete' '500' '--exclude-from' $excludesFile '--transfers' '8' '--checkers' '8'
+                      $rc2 = $LASTEXITCODE
+                      $ErrorActionPreference = $prevEap2
+                      if ($rc2 -ne 0) {
+                          throw "rclone sync down (RAM) failed with code $rc2"
+                      }
+                  }
+
+                  Write-Utf8NoBom -Path 'W:\.restored-ok' -Content ((Get-Date).ToUniversalTime().ToString('o'))
+                  Write-RelayLog 'Restore completed cleanly and W:\.restored-ok created.'
+              } else {
+                  if (-not (Test-Path -LiteralPath 'W:\.restored-ok')) {
+                      throw 'WIPE PROTECTION: Refusing sync UP because W:\.restored-ok does not exist!'
+                  }
+                  if (-not $Force -and (Test-Path -LiteralPath 'C:\Persist\control\sync.pause')) {
+                      Write-RelayLog 'sync.pause is set; skipping sync UP.'
+                      exit 0
+                  }
+
+                  foreach ($d in @($gProfiles, $gRam)) {
+                      if (-not (Test-Path -LiteralPath $d)) {
+                          New-Item -ItemType Directory -Path $d -Force | Out-Null
+                      }
+                  }
+
+                  if (Test-Path -LiteralPath $wProfiles) {
+                      $prevEap3 = $ErrorActionPreference
+                      $ErrorActionPreference = 'Continue'
+                      & $rcloneExe sync $wProfiles $gProfiles '--max-delete' '500' '--exclude-from' $excludesFile '--local-no-check-updated' '--transfers' '8' '--checkers' '8'
+                      $rcUp1 = $LASTEXITCODE
+                      $ErrorActionPreference = $prevEap3
+                      if ($rcUp1 -ne 0) {
+                          Write-RelayLog "rclone sync up (Profiles) returned code $rcUp1" 'WARN'
+                      }
+                  }
+
+                  if (Test-Path -LiteralPath $wRam) {
+                      $prevEap4 = $ErrorActionPreference
+                      $ErrorActionPreference = 'Continue'
+                      & $rcloneExe sync $wRam $gRam '--max-delete' '500' '--exclude-from' $excludesFile '--local-no-check-updated' '--transfers' '8' '--checkers' '8'
+                      $rcUp2 = $LASTEXITCODE
+                      $ErrorActionPreference = $prevEap4
+                      if ($rcUp2 -ne 0) {
+                          Write-RelayLog "rclone sync up (RAM) returned code $rcUp2" 'WARN'
+                      }
+                  }
+                  Write-RelayLog "Profile sync UP finished ($SourceRoot -> $gProfiles)."
+              }
+          } finally {
+              if ($acquired) {
+                  try { $mutex.ReleaseMutex() } catch {}
+              }
+              $mutex.Dispose()
+          }
+          '@
+          [System.IO.File]::WriteAllText('C:\Persist\scripts\sync-profiles.ps1', $syncProfilesScript, $utf8NoBom)
+
+          $syncDaemonScript = @'
+          $ErrorActionPreference = 'Continue'
+          . 'C:\Persist\scripts\lib.ps1'
+
+          $logFile = 'C:\Persist\logs\sync-daemon.log'
+          Write-RelayLog '60s live sync-daemon started.' 'INFO' $logFile
+
+          while (-not (Test-Path -LiteralPath 'C:\Persist\control\shutdown.flag')) {
+              Start-Sleep -Seconds 60
+              if (Test-Path -LiteralPath 'C:\Persist\control\shutdown.flag') { break }
+              if (Test-Path -LiteralPath 'C:\Persist\control\sync.pause') {
+                  continue
+              }
+              if (-not (Test-Path -LiteralPath 'W:\.restored-ok')) {
+                  Write-RelayLog 'W:\.restored-ok missing; skipping periodic sync UP.' 'WARN' $logFile
+                  continue
+              }
+              try {
+                  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\Persist\scripts\sync-profiles.ps1' -Direction up
+              } catch {
+                  Write-RelayLog "sync-daemon iteration error: $_" 'WARN' $logFile
+              }
+          }
+          Write-RelayLog 'sync-daemon exiting.' 'INFO' $logFile
+          '@
+          [System.IO.File]::WriteAllText('C:\Persist\scripts\sync-daemon.ps1', $syncDaemonScript, $utf8NoBom)
+
+          $scanScript = @'
+          $ErrorActionPreference = 'Continue'
+          . 'C:\Persist\scripts\lib.ps1'
+
+          $cfg = Get-RelayConfig
+          $tabs = @()
+          try {
+              $cdpPages = Invoke-RestMethod -Uri 'http://127.0.0.1:9222/json/list' -TimeoutSec 4
+              foreach ($p in @($cdpPages)) {
+                  if ($p.type -eq 'page' -and $p.url) {
+                      $u = [string]$p.url
+                      if ($u -notmatch '^(chrome-extension://|devtools://|about:blank$)') {
+                          $tabs += [PSCustomObject]@{
+                              title = [string]$p.title
+                              url   = $u
+                          }
+                      }
+                  }
+              }
+          } catch {
+              Write-RelayLog "scan.ps1 CDP query skipped (Chrome CDP not reachable): $_" 'WARN'
+          }
+
+          $apps = @()
+          try {
+              $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object {
+                  $_.MainWindowHandle -ne 0 -and $_.ProcessName -notin @('ApplicationFrameHost', 'TextInputHost', 'ShellExperienceHost', 'SearchHost', 'StartMenuExperienceHost')
+              }
+              foreach ($pr in $procs) {
+                  $exePath = $null
+                  try { $exePath = $pr.MainModule.FileName } catch {}
+                  $apps += [PSCustomObject]@{
+                      name  = $pr.ProcessName
+                      title = $pr.MainWindowTitle
+                      path  = $exePath
+                  }
+              }
+          } catch {
+          }
+
+          $stateObj = [PSCustomObject]@{
+              captured_at = (Get-Date).ToUniversalTime().ToString('o')
+              repo        = $cfg.this_repo
+              run_id      = $cfg.gh_run_id
+              hostname    = $env:COMPUTERNAME
+              ts_hostname = $cfg.ts_hostname
+              auto_live   = (Test-Path -LiteralPath 'C:\Persist\control\auto-live.enabled')
+              chrome_tabs = @($tabs)
+              open_apps   = @($apps)
+          }
+
+          $json = ConvertTo-Json -InputObject $stateObj -Depth 10
+          Write-Utf8NoBom -Path 'C:\Persist\state\open-state.json' -Content $json
+          Write-RelayLog "scan.ps1 saved open-state.json (tabs=$($tabs.Count), apps=$($apps.Count))."
+          '@
+          [System.IO.File]::WriteAllText('C:\Persist\scripts\scan.ps1', $scanScript, $utf8NoBom)
+
+          $launchAppsScript = @'
+          $ErrorActionPreference = 'Continue'
+          . 'C:\Persist\scripts\lib.ps1'
+
+          Prepare-ChromeProfile -ProfileRoot 'W:\Profiles\ChromeData'
+
+          $chromeExe = $null
+          foreach ($cand in @(
+              'C:\Program Files\Google\Chrome\Application\chrome.exe',
+              'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe',
+              'C:\Users\runneradmin\AppData\Local\Google\Chrome\Application\chrome.exe'
+          )) {
+              if (Test-Path -LiteralPath $cand) {
+                  $chromeExe = $cand
+                  break
+              }
+          }
+
+          $savedTabs = @()
+          $savedApps = @()
+          if (Test-Path -LiteralPath 'C:\Persist\state\open-state.json') {
+              try {
+                  $rawState = [System.IO.File]::ReadAllText('C:\Persist\state\open-state.json').TrimStart([char]0xFEFF)
+                  $st = $rawState | ConvertFrom-Json
+                  if ($st -and $st.chrome_tabs) {
+                      $savedTabs = @($st.chrome_tabs | ForEach-Object { [string]$_.url } | Where-Object { $_ -and $_ -ne 'about:blank' } | Select-Object -Unique)
+                  }
+                  if ($st -and $st.open_apps) {
+                      $savedApps = @($st.open_apps)
+                  }
+              } catch {
+                  Write-RelayLog "Failed to parse open-state.json: $_" 'WARN'
+              }
+          }
+
+          if ($chromeExe) {
+              $chromeRunning = Get-Process -Name 'chrome' -ErrorAction SilentlyContinue
+              if (-not $chromeRunning) {
+                  $chromeArgs = @(
+                      '--user-data-dir="W:\Profiles\ChromeData"',
+                      '--disk-cache-dir="W:\RAM\ChromeCache"',
+                      '--remote-debugging-port=9222',
+                      '--remote-allow-origins=*',
+                      '--no-first-run',
+                      '--no-default-browser-check',
+                      '--disable-session-crashed-bubble',
+                      '--disable-background-timer-throttling',
+                      '--disable-renderer-backgrounding'
+                  )
+                  if ($savedTabs.Count -gt 0) {
+                      foreach ($u in $savedTabs) {
+                          $chromeArgs += "`"$u`""
+                      }
+                  } else {
+                      $chromeArgs += 'about:blank'
+                  }
+                  $argLine = $chromeArgs -join ' '
+                  Write-RelayLog "Launching Chrome in user session with $($savedTabs.Count) restored tab(s)..."
+                  Invoke-InUserSession -TaskName 'RelayChrome' -Exe $chromeExe -Arguments $argLine
+                  Start-Sleep -Seconds 5
+              } else {
+                  Write-RelayLog 'Chrome already running; syncing missing saved tabs via CDP...'
+                  try {
+                      $existing = Invoke-RestMethod -Uri 'http://127.0.0.1:9222/json/list' -TimeoutSec 4
+                      $existingUrls = @($existing | ForEach-Object { [string]$_.url })
+                      foreach ($u in $savedTabs) {
+                          if ($existingUrls -notcontains $u) {
+                              $encUrl = [Uri]::EscapeDataString($u)
+                              try {
+                                  Invoke-RestMethod -Method Put -Uri "http://127.0.0.1:9222/json/new?$encUrl" -TimeoutSec 3 | Out-Null
+                              } catch {
+                                  Start-Process -FilePath $chromeExe -ArgumentList "--user-data-dir=`"W:\Profiles\ChromeData`" `"$u`""
+                              }
+                          }
+                      }
+                  } catch {
+                      Write-RelayLog "Chrome CDP tab restore fallback warning: $_" 'WARN'
+                  }
+              }
+          } else {
+              Write-RelayLog 'Google Chrome binary not found; skipping Chrome launch.' 'WARN'
+          }
+
+          $tgSaved = $savedApps | Where-Object { $_.name -ieq 'Telegram' } | Select-Object -First 1
+          if ($tgSaved) {
+              $tgExe = $null
+              foreach ($tc in @(
+                  [string]$tgSaved.path,
+                  'C:\Users\runneradmin\AppData\Roaming\Telegram Desktop\Telegram.exe',
+                  'C:\Program Files\Telegram Desktop\Telegram.exe'
+              )) {
+                  if ($tc -and (Test-Path -LiteralPath $tc)) {
+                      $tgExe = $tc
+                      break
+                  }
+              }
+              if ($tgExe -and -not (Get-Process -Name 'Telegram' -ErrorAction SilentlyContinue)) {
+                  Write-RelayLog "Relaunching Telegram Desktop from $tgExe..."
+                  Invoke-InUserSession -TaskName 'RelayTelegram' -Exe $tgExe -Arguments '-workdir "W:\Profiles\TelegramData"'
+              }
+          }
+          '@
+          [System.IO.File]::WriteAllText('C:\Persist\scripts\launch-apps.ps1', $launchAppsScript, $utf8NoBom)
+
+          $requestScript = @'
+          param(
+              [Parameter(Mandatory = $true)][ValidateSet('save', 'switch')][string]$Action
+          )
+          $ErrorActionPreference = 'Continue'
+          . 'C:\Persist\scripts\lib.ps1'
+
+          $reqFile = if ($Action -eq 'save') { 'C:\Persist\control\save.req' } else { 'C:\Persist\control\switch.req' }
+          $statusFile = 'C:\Persist\control\request.status'
+          if (Test-Path -LiteralPath $statusFile) {
+              Remove-Item -LiteralPath $statusFile -Force -ErrorAction SilentlyContinue
+          }
+
+          $payload = @{
+              action       = $Action
+              requested_at = (Get-Date).ToUniversalTime().ToString('o')
+          }
+          Write-Utf8NoBom -Path $reqFile -Content (ConvertTo-Json -InputObject $payload -Depth 4)
+          Write-Host "Requested '$Action'. Waiting for workflow controller response..."
+
+          $lastMsg = ''
+          for ($i = 1; $i -le 180; $i++) {
+              if (Test-Path -LiteralPath $statusFile) {
+                  $msg = [System.IO.File]::ReadAllText($statusFile).Trim()
+                  if ($msg -and $msg -ne $lastMsg) {
+                      Write-Host "[STATUS] $msg"
+                      $lastMsg = $msg
+                  }
+                  if ($msg -match '^(DONE|CANCELLED|ERROR):') {
+                      break
+                  }
+              }
+              if (-not (Test-Path -LiteralPath $reqFile) -and $i -gt 3 -and $lastMsg -match '^(DONE|CANCELLED|ERROR):') {
+                  break
+              }
+              Start-Sleep -Seconds 2
+          }
+          Start-Sleep -Seconds 3
+          '@
+          [System.IO.File]::WriteAllText('C:\Persist\scripts\request.ps1', $requestScript, $utf8NoBom)
+
+          $toggleAutoLiveScript = @'
+          $ErrorActionPreference = 'Stop'
+          . 'C:\Persist\scripts\lib.ps1'
+
+          $flag = 'C:\Persist\control\auto-live.enabled'
+          if (Test-Path -LiteralPath $flag) {
+              Remove-Item -LiteralPath $flag -Force
+              Write-Host 'Auto-LIVE is now DISABLED (OFF).' -ForegroundColor Yellow
+              Write-RelayLog 'Auto-LIVE toggled OFF via shortcut.'
+          } else {
+              Write-Utf8NoBom -Path $flag -Content ((Get-Date).ToUniversalTime().ToString('o'))
+              Write-Host 'Auto-LIVE is now ENABLED (ON).' -ForegroundColor Green
+              Write-RelayLog 'Auto-LIVE toggled ON via shortcut.'
+          }
+          Start-Sleep -Seconds 3
+          '@
+          [System.IO.File]::WriteAllText('C:\Persist\scripts\toggle-autolive.ps1', $toggleAutoLiveScript, $utf8NoBom)
+
+          $studioAgentScript = @'
+          $ErrorActionPreference = 'Continue'
+          if ([System.Threading.Thread]::CurrentThread.ApartmentState -ne [System.Threading.ApartmentState]::STA) {
+              & powershell.exe -STA -NoProfile -ExecutionPolicy Bypass -File 'C:\Persist\scripts\studio-agent.ps1'
+              exit $LASTEXITCODE
+          }
+
+          . 'C:\Persist\scripts\lib.ps1'
+          Add-Type -AssemblyName UIAutomationClient
+          Add-Type -AssemblyName UIAutomationTypes
+          Add-Type -AssemblyName System.Windows.Forms
+
+          $winCs = '
+          using System;
+          using System.Runtime.InteropServices;
+
+          public static class StudioNative {
+              [DllImport("user32.dll")]
+              public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+              [DllImport("user32.dll")]
+              public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+              [DllImport("user32.dll")]
+              public static extern bool SetCursorPos(int X, int Y);
+
+              [DllImport("user32.dll")]
+              public static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo);
+
+              public static void ClickAt(int x, int y) {
+                  SetCursorPos(x, y);
+                  System.Threading.Thread.Sleep(120);
+                  mouse_event(0x0002, x, y, 0, UIntPtr.Zero);
+                  System.Threading.Thread.Sleep(60);
+                  mouse_event(0x0004, x, y, 0, UIntPtr.Zero);
+              }
+          }
+          '
+          if (-not ('StudioNative' -as [type])) {
+              Add-Type -TypeDefinition $winCs -Language CSharp
+          }
+
+          $logFile = 'C:\Persist\logs\studio-agent.log'
+          Write-RelayLog 'studio-agent.ps1 (STA UI Automation) started.' 'INFO' $logFile
+
+          $studioExe = Find-TikTokStudioExe
+          if (-not $studioExe) {
+              Write-RelayLog 'TikTok LIVE Studio.exe not found yet; waiting for manual install or G:\ installer...' 'WARN' $logFile
+              while (-not (Test-Path -LiteralPath 'C:\Persist\control\shutdown.flag') -and -not (Test-Path -LiteralPath 'C:\Persist\control\switching.flag')) {
+                  $studioExe = Find-TikTokStudioExe
+                  if ($studioExe) { break }
+                  Start-Sleep -Seconds 10
+              }
+          }
+
+          if (-not $studioExe -or (Test-Path -LiteralPath 'C:\Persist\control\shutdown.flag')) {
+              Write-Utf8NoBom -Path 'C:\Persist\control\end-live-done.flag' -Content 'no-exe'
+              exit 0
+          }
+
+          function Ensure-StudioRunning {
+              param([string]$ExePath)
+              $proc = Get-Process -Name 'TikTok LIVE Studio' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+              if (-not $proc) {
+                  $anyProc = Get-Process -Name 'TikTok LIVE Studio' -ErrorAction SilentlyContinue | Select-Object -First 1
+                  if (-not $anyProc) {
+                      Write-RelayLog "Launching TikTok LIVE Studio.exe with --force-renderer-accessibility..." 'INFO' $logFile
+                      Start-Process -FilePath $ExePath -ArgumentList '--force-renderer-accessibility' -WorkingDirectory (Split-Path -Parent $ExePath)
+                  }
+                  for ($w = 1; $w -le 30; $w++) {
+                      Start-Sleep -Seconds 2
+                      $proc = Get-Process -Name 'TikTok LIVE Studio' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+                      if ($proc) { break }
+                  }
+              }
+              return $proc
+          }
+
+          function Get-StudioWindowElement {
+              $proc = Get-Process -Name 'TikTok LIVE Studio' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+              if (-not $proc) { return $null }
+              try {
+                  return [System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)
+              } catch {
+                  return $null
+              }
+          }
+
+          function Get-AllUiaElements {
+              param([System.Windows.Automation.AutomationElement]$Root)
+              $list = New-Object System.Collections.Generic.List[System.Windows.Automation.AutomationElement]
+              if (-not $Root) { return $list }
+              try {
+                  $found = $Root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+                  for ($i = 0; $i -lt $found.Count; $i++) {
+                      [void]$list.Add($found.Item($i))
+                  }
+              } catch {
+              }
+              return $list
+          }
+
+          function Invoke-UiaElementClick {
+              param(
+                  [System.Windows.Automation.AutomationElement]$Element,
+                  [IntPtr]$WindowHandle
+              )
+              if (-not $Element) { return $false }
+              try {
+                  $invObj = $null
+                  if ($Element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invObj)) {
+                      ([System.Windows.Automation.InvokePattern]$invObj).Invoke()
+                      return $true
+                  }
+              } catch {
+              }
+              try {
+                  $rect = $Element.Current.BoundingRectangle
+                  if (-not $rect.IsEmpty -and $rect.Width -gt 2 -and $rect.Height -gt 2) {
+                      if ($WindowHandle -ne [IntPtr]::Zero) {
+                          [void][StudioNative]::ShowWindow($WindowHandle, 9)
+                          [void][StudioNative]::SetForegroundWindow($WindowHandle)
+                          Start-Sleep -Milliseconds 150
+                      }
+                      $cx = [int]($rect.Left + ($rect.Width / 2))
+                      $cy = [int]($rect.Top + ($rect.Height / 2))
+                      [StudioNative]::ClickAt($cx, $cy)
+                      return $true
+                  }
+              } catch {
+              }
+              return $false
+          }
+
+          function Get-ToggleStateSafe {
+              param([System.Windows.Automation.AutomationElement]$Element)
+              if (-not $Element) { return 'Unknown' }
+              try {
+                  $tpObj = $null
+                  if ($Element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tpObj)) {
+                      $tp = [System.Windows.Automation.TogglePattern]$tpObj
+                      return [string]$tp.Current.ToggleState
+                  }
+              } catch {
+              }
+              try {
+                  $vpObj = $null
+                  if ($Element.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vpObj)) {
+                      $val = ([string]([System.Windows.Automation.ValuePattern]$vpObj).Current.Value).Trim()
+                      if ($val -match '^(?i)(off|false|0|disabled)$') { return 'Off' }
+                      if ($val -match '^(?i)(on|true|1|enabled)$') { return 'On' }
+                  }
+              } catch {
+              }
+              try {
+                  $elName = [string]$Element.Current.Name
+                  if ($elName -match '(?i)\bOff\b') { return 'Off' }
+                  if ($elName -match '(?i)\bOn\b') { return 'On' }
+              } catch {
+              }
+              return 'Unknown'
+          }
+
+          function Disable-LiveGiftsFailClosed {
+              param(
+                  [System.Windows.Automation.AutomationElement]$Root,
+                  [IntPtr]$WindowHandle
+              )
+              if (-not $Root) { return $false }
+              $elements = Get-AllUiaElements -Root $Root
+
+              $giftToggle = $null
+              foreach ($el in $elements) {
+                  try {
+                      $nm = [string]$el.Current.Name
+                      if ($nm -match '(?i)(LIVE\s*Gifts|Receive\s*LIVE\s*Gifts)') {
+                          $tpObj = $null
+                          if ($el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tpObj)) {
+                              $giftToggle = $el
+                              break
+                          }
+                      }
+                  } catch {}
+              }
+
+              if (-not $giftToggle) {
+                  $labelEl = $null
+                  foreach ($el in $elements) {
+                      try {
+                          $nm = [string]$el.Current.Name
+                          if ($nm -match '(?i)^LIVE\s*Gifts$|(?i)Receive\s*LIVE\s*Gifts') {
+                              $labelEl = $el
+                              break
+                          }
+                      } catch {}
+                  }
+                  if ($labelEl) {
+                      try {
+                          $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+                          $parent = $walker.GetParent($labelEl)
+                          for ($up = 0; $up -lt 3 -and $parent; $up++) {
+                              $sibs = $parent.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+                              for ($j = 0; $j -lt $sibs.Count; $j++) {
+                                  $cand = $sibs.Item($j)
+                                  $tpObj2 = $null
+                                  if ($cand.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tpObj2)) {
+                                      $giftToggle = $cand
+                                      break
+                                  }
+                                  $ct = $cand.Current.ControlType
+                                  if ($ct -eq [System.Windows.Automation.ControlType]::CheckBox -or $ct -eq [System.Windows.Automation.ControlType]::Button) {
+                                      $giftToggle = $cand
+                                  }
+                              }
+                              if ($giftToggle) { break }
+                              $parent = $walker.GetParent($parent)
+                          }
+                      } catch {}
+                  }
+              }
+
+              if (-not $giftToggle) {
+                  Write-RelayLog 'FAIL-CLOSED: LIVE Gifts toggle control not found in UIA tree. Blocking Go LIVE!' 'WARN' $logFile
+                  return $false
+              }
+
+              $state = Get-ToggleStateSafe -Element $giftToggle
+              if ($state -eq 'Off') {
+                  Write-RelayLog 'LIVE Gifts verified OFF.' 'INFO' $logFile
+                  return $true
+              }
+
+              Write-RelayLog "LIVE Gifts current state='$state'; attempting TogglePattern first..." 'INFO' $logFile
+              try {
+                  $tpObj = $null
+                  if ($giftToggle.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tpObj)) {
+                      ([System.Windows.Automation.TogglePattern]$tpObj).Toggle()
+                      Start-Sleep -Milliseconds 600
+                      $state = Get-ToggleStateSafe -Element $giftToggle
+                      if ($state -eq 'Off') {
+                          Write-RelayLog 'LIVE Gifts turned OFF via TogglePattern and verified.' 'INFO' $logFile
+                          return $true
+                      }
+                  }
+              } catch {
+                  Write-RelayLog "TogglePattern failed on LIVE Gifts: $_" 'WARN' $logFile
+              }
+
+              Write-RelayLog 'Trying coordinate click fallback on LIVE Gifts toggle...' 'INFO' $logFile
+              try {
+                  $rect = $giftToggle.Current.BoundingRectangle
+                  if (-not $rect.IsEmpty -and $rect.Width -gt 2 -and $rect.Height -gt 2) {
+                      if ($WindowHandle -ne [IntPtr]::Zero) {
+                          [void][StudioNative]::ShowWindow($WindowHandle, 9)
+                          [void][StudioNative]::SetForegroundWindow($WindowHandle)
+                          Start-Sleep -Milliseconds 150
+                      }
+                      $cx = [int]($rect.Left + ($rect.Width / 2))
+                      $cy = [int]($rect.Top + ($rect.Height / 2))
+                      [StudioNative]::ClickAt($cx, $cy)
+                      Start-Sleep -Milliseconds 700
+                      $state = Get-ToggleStateSafe -Element $giftToggle
+                      if ($state -eq 'Off') {
+                          Write-RelayLog 'LIVE Gifts turned OFF via coordinate click and verified.' 'INFO' $logFile
+                          return $true
+                      }
+                  }
+              } catch {
+                  Write-RelayLog "Coordinate click fallback error on LIVE Gifts: $_" 'WARN' $logFile
+              }
+
+              Write-RelayLog "FAIL-CLOSED: LIVE Gifts state is still '$state' (not Off). Blocking Go LIVE!" 'ERROR' $logFile
+              return $false
+          }
+
+          function Test-IsAlreadyLive {
+              param([System.Windows.Automation.AutomationElement]$Root)
+              if (-not $Root) { return $false }
+              $elements = Get-AllUiaElements -Root $Root
+              foreach ($el in $elements) {
+                  try {
+                      $nm = [string]$el.Current.Name
+                      $ct = $el.Current.ControlType
+                      if ($ct -eq [System.Windows.Automation.ControlType]::Button -and $nm -match '(?i)^(End|Stop)\s*LIVE$') {
+                          return $true
+                      }
+                  } catch {}
+              }
+              return $false
+          }
+
+          function Invoke-SafeEndLive {
+              $root = Get-StudioWindowElement
+              if (-not $root) { return }
+              $proc = Get-Process -Name 'TikTok LIVE Studio' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+              $hwnd = if ($proc) { $proc.MainWindowHandle } else { [IntPtr]::Zero }
+
+              $elements = Get-AllUiaElements -Root $root
+              $endBtn = $null
+              foreach ($el in $elements) {
+                  try {
+                      $nm = [string]$el.Current.Name
+                      $ct = $el.Current.ControlType
+                      if ($ct -eq [System.Windows.Automation.ControlType]::Button -and $nm -match '(?i)^(End|Stop)\s*LIVE$') {
+                          $endBtn = $el
+                          break
+                      }
+                  } catch {}
+              }
+              if (-not $endBtn) {
+                  Write-RelayLog 'End LIVE button not present; stream is not active.' 'INFO' $logFile
+                  return
+              }
+
+              Write-RelayLog 'Clicking End LIVE for safe handoff shutdown...' 'INFO' $logFile
+              [void](Invoke-UiaElementClick -Element $endBtn -WindowHandle $hwnd)
+
+              for ($k = 1; $k -le 10; $k++) {
+                  Start-Sleep -Seconds 1
+                  $root2 = Get-StudioWindowElement
+                  if (-not $root2) { break }
+                  $els2 = Get-AllUiaElements -Root $root2
+                  $confirm = $null
+                  foreach ($el in $els2) {
+                      try {
+                          $nm = [string]$el.Current.Name
+                          $ct = $el.Current.ControlType
+                          if ($ct -eq [System.Windows.Automation.ControlType]::Button -and $nm -match '(?i)^(End|End now|Confirm|OK|Yes)$') {
+                              $confirm = $el
+                              break
+                          }
+                      } catch {}
+                  }
+                  if ($confirm) {
+                      Write-RelayLog "Confirming End LIVE modal ($($confirm.Current.Name))..." 'INFO' $logFile
+                      [void](Invoke-UiaElementClick -Element $confirm -WindowHandle $hwnd)
+                      Start-Sleep -Seconds 2
+                      break
+                  }
+                  if (-not (Test-IsAlreadyLive -Root $root2)) {
+                      Write-RelayLog 'End LIVE confirmed complete.' 'INFO' $logFile
+                      break
+                  }
+              }
+          }
+
+          function Handle-PostGoLiveDialogs {
+              param([IntPtr]$WindowHandle)
+              for ($s = 1; $s -le 12; $s++) {
+                  Start-Sleep -Seconds 1
+                  $root = Get-StudioWindowElement
+                  if (-not $root) { break }
+                  if (Test-IsAlreadyLive -Root $root) {
+                      Write-RelayLog 'Broadcast is LIVE (End LIVE button detected)!' 'INFO' $logFile
+                      return 'LIVE'
+                  }
+                  $els = Get-AllUiaElements -Root $root
+                  $hasConflict = $false
+                  foreach ($el in $els) {
+                      try {
+                          $nm = [string]$el.Current.Name
+                          if ($nm -match '(?i)(active on another device|another device|already live|stream.*elsewhere)') {
+                              $hasConflict = $true
+                              break
+                          }
+                      } catch {}
+                  }
+
+                  if ($hasConflict) {
+                      Write-RelayLog 'Detected "active on another device" conflict dialog!' 'WARN' $logFile
+                      $actionBtn = $null
+                      foreach ($el in $els) {
+                          try {
+                              $nm = [string]$el.Current.Name
+                              $ct = $el.Current.ControlType
+                              if ($ct -eq [System.Windows.Automation.ControlType]::Button -and $nm -match '(?i)^(Switch|Continue|Go LIVE|Confirm|End.*Go LIVE|OK)$') {
+                                  $actionBtn = $el
+                                  break
+                              }
+                          } catch {}
+                      }
+                      if ($actionBtn) {
+                          Write-RelayLog "Clicking conflict resolution button: $($actionBtn.Current.Name)" 'INFO' $logFile
+                          [void](Invoke-UiaElementClick -Element $actionBtn -WindowHandle $WindowHandle)
+                          Start-Sleep -Seconds 3
+                          continue
+                      }
+                      return 'CONFLICT'
+                  }
+
+                  $confirmBtn = $null
+                  foreach ($el in $els) {
+                      try {
+                          $nm = [string]$el.Current.Name
+                          $ct = $el.Current.ControlType
+                          if ($ct -eq [System.Windows.Automation.ControlType]::Button -and $nm -match '(?i)^(Confirm|Start LIVE|Go LIVE now|Continue|Allow)$') {
+                              $confirmBtn = $el
+                              break
+                          }
+                      } catch {}
+                  }
+                  if ($confirmBtn) {
+                      if (-not (Disable-LiveGiftsFailClosed -Root $root -WindowHandle $WindowHandle)) {
+                          Write-RelayLog 'FAIL-CLOSED: Aborting modal confirmation because LIVE Gifts could not be verified OFF!' 'ERROR' $logFile
+                          return 'FAILCLOSED'
+                      }
+                      Write-RelayLog "Clicking confirmation modal button: $($confirmBtn.Current.Name)" 'INFO' $logFile
+                      [void](Invoke-UiaElementClick -Element $confirmBtn -WindowHandle $WindowHandle)
+                      Start-Sleep -Seconds 2
+                  }
+              }
+              return 'PENDING'
+          }
+
+          [void](Ensure-StudioRunning -ExePath $studioExe)
+
+          while (-not (Test-Path -LiteralPath 'C:\Persist\control\shutdown.flag')) {
+              if (Test-Path -LiteralPath 'C:\Persist\control\switching.flag') {
+                  Write-RelayLog 'switching.flag received after Tailscale IP release; ending LIVE safely...' 'INFO' $logFile
+                  Invoke-SafeEndLive
+                  Write-Utf8NoBom -Path 'C:\Persist\control\end-live-done.flag' -Content ((Get-Date).ToUniversalTime().ToString('o'))
+                  break
+              }
+
+              $proc = Ensure-StudioRunning -ExePath $studioExe
+              if ($proc -and (Test-Path -LiteralPath 'C:\Persist\control\auto-live.enabled') -and (Test-Path -LiteralPath 'C:\Persist\control\tailscale-ready.flag')) {
+                  $root = Get-StudioWindowElement
+                  if ($root -and -not (Test-IsAlreadyLive -Root $root)) {
+                      $giftsOff = Disable-LiveGiftsFailClosed -Root $root -WindowHandle $proc.MainWindowHandle
+                      if ($giftsOff) {
+                          $els = Get-AllUiaElements -Root $root
+                          $goBtn = $null
+                          foreach ($el in $els) {
+                              try {
+                                  $nm = [string]$el.Current.Name
+                                  $ct = $el.Current.ControlType
+                                  if ($ct -eq [System.Windows.Automation.ControlType]::Button -and $nm -match '(?i)^Go\s*LIVE$') {
+                                      $goBtn = $el
+                                      break
+                                  }
+                              } catch {}
+                          }
+                          if ($goBtn) {
+                              Write-RelayLog 'LIVE Gifts verified OFF; clicking Go LIVE...' 'INFO' $logFile
+                              [void](Invoke-UiaElementClick -Element $goBtn -WindowHandle $proc.MainWindowHandle)
+                              $outcome = Handle-PostGoLiveDialogs -WindowHandle $proc.MainWindowHandle
+                              Write-RelayLog "Go LIVE attempt outcome: $outcome" 'INFO' $logFile
+                              if ($outcome -eq 'CONFLICT') {
+                                  Start-Sleep -Seconds 6
+                              }
+                          }
+                      }
+                  }
+              }
+
+              Start-Sleep -Seconds 5
+          }
+          Write-RelayLog 'studio-agent.ps1 exiting.' 'INFO' $logFile
+          '@
+          [System.IO.File]::WriteAllText('C:\Persist\scripts\studio-agent.ps1', $studioAgentScript, $utf8NoBom)
+
+          $desktop = [Environment]::GetFolderPath('Desktop')
+          if (-not $desktop) { $desktop = 'C:\Users\runneradmin\Desktop' }
+          if (-not (Test-Path -LiteralPath $desktop)) {
+              New-Item -ItemType Directory -Path $desktop -Force | Out-Null
+          }
+          $wsh = New-Object -ComObject WScript.Shell
+
+          $sc1 = $wsh.CreateShortcut((Join-Path $desktop 'Save Machine Now.lnk'))
+          $sc1.TargetPath = 'powershell.exe'
+          $sc1.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\request.ps1" -Action save'
+          $sc1.WorkingDirectory = 'C:\Persist\scripts'
+          $sc1.IconLocation = 'shell32.dll,258'
+          $sc1.Save()
+
+          $sc2 = $wsh.CreateShortcut((Join-Path $desktop 'Save & Switch Machine.lnk'))
+          $sc2.TargetPath = 'powershell.exe'
+          $sc2.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\request.ps1" -Action switch'
+          $sc2.WorkingDirectory = 'C:\Persist\scripts'
+          $sc2.IconLocation = 'shell32.dll,238'
+          $sc2.Save()
+
+          $sc3 = $wsh.CreateShortcut((Join-Path $desktop 'Toggle Auto-LIVE.lnk'))
+          $sc3.TargetPath = 'powershell.exe'
+          $sc3.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\toggle-autolive.ps1"'
+          $sc3.WorkingDirectory = 'C:\Persist\scripts'
+          $sc3.IconLocation = 'shell32.dll,137'
+          $sc3.Save()
+
+          Write-Host 'Step 01 completed: studio scripts, config, and desktop shortcuts initialized.'
+
+      - name: 02 Restrict RDP to Tailscale CIDR and install Tailscale stopped
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . 'C:\Persist\scripts\lib.ps1'
+
+          if (-not $env:RDP_PASSWORD) {
+            throw 'RDP_PASSWORD secret is empty.'
+          }
+
+          Write-RelayLog 'Configuring runneradmin RDP password and Remote Desktop settings...'
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & net.exe user runneradmin $env:RDP_PASSWORD 2>&1 | Out-Null
+          $netRc = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
+          if ($netRc -ne 0) {
+            throw "Failed to set runneradmin password (exit=$netRc)"
+          }
+
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0 -Type DWord -Force
+          $tsTcpKey = 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+          if (Test-Path -LiteralPath $tsTcpKey) {
+            Set-ItemProperty -Path $tsTcpKey -Name 'UserAuthentication' -Value 1 -Type DWord -Force
+          }
+
+          Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object {
+            $_.DisplayGroup -eq 'Remote Desktop' -or $_.DisplayName -like 'Remote Desktop*' -or $_.DisplayName -like '*3389*'
+          } | Disable-NetFirewallRule -ErrorAction SilentlyContinue
+
+          Get-NetFirewallPortFilter -Protocol TCP -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -eq 3389 } | ForEach-Object {
+            $rule = Get-NetFirewallRule -AssociatedNetFirewallPortFilter $_ -ErrorAction SilentlyContinue
+            if ($rule -and $rule.Direction -eq 'Inbound' -and $rule.Action -eq 'Allow' -and $rule.Name -notlike 'Relay-RDP-Tailscale*') {
+              Disable-NetFirewallRule -InputObject $rule -ErrorAction SilentlyContinue
+            }
+          }
+          Get-NetFirewallPortFilter -Protocol UDP -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -eq 3389 } | ForEach-Object {
+            $rule = Get-NetFirewallRule -AssociatedNetFirewallPortFilter $_ -ErrorAction SilentlyContinue
+            if ($rule -and $rule.Direction -eq 'Inbound' -and $rule.Action -eq 'Allow' -and $rule.Name -notlike 'Relay-RDP-Tailscale*') {
+              Disable-NetFirewallRule -InputObject $rule -ErrorAction SilentlyContinue
+            }
+          }
+
+          Remove-NetFirewallRule -Name 'Relay-RDP-Tailscale-TCP' -ErrorAction SilentlyContinue
+          Remove-NetFirewallRule -Name 'Relay-RDP-Tailscale-UDP' -ErrorAction SilentlyContinue
+          New-NetFirewallRule -Name 'Relay-RDP-Tailscale-TCP' -DisplayName 'Relay RDP Tailscale TCP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
+          New-NetFirewallRule -Name 'Relay-RDP-Tailscale-UDP' -DisplayName 'Relay RDP Tailscale UDP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 3389 -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
+          Set-NetFirewallProfile -Profile Domain,Public,Private -DefaultInboundAction Block
+
+          Start-Service -Name 'TermService' -ErrorAction SilentlyContinue
+
+          Write-RelayLog 'Installing Tailscale and keeping it stopped until Step 04...'
+          $prevEap2 = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & choco install tailscale -y --no-progress
+          $chocoRc = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap2
+          if ($chocoRc -ne 0 -and -not (Test-Path -LiteralPath 'C:\Program Files\Tailscale\tailscale.exe')) {
+            $msiPath = 'C:\Persist\control\tailscale-setup.msi'
+            Invoke-WebRequest -Uri 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile $msiPath -UseBasicParsing
+            $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $msiPath, '/qn', '/norestart') -Wait -PassThru
+            Remove-Item -LiteralPath $msiPath -Force -ErrorAction SilentlyContinue
+            if ($p.ExitCode -ne 0) {
+              throw "Tailscale MSI install failed with code $($p.ExitCode)"
+            }
+          }
+
+          $svc = Get-Service -Name 'Tailscale' -ErrorAction SilentlyContinue
+          if ($svc) {
+            Set-Service -Name 'Tailscale' -StartupType Manual -ErrorAction SilentlyContinue
+            if ($svc.Status -ne 'Stopped') {
+              Stop-Service -Name 'Tailscale' -Force -ErrorAction SilentlyContinue
+            }
+          }
+          Stop-TailscaleNow
+          Write-RelayLog 'Step 02 completed: RDP locked to 100.64.0.0/10 and Tailscale installed & stopped.'
+
+      - name: 03 Determine boot mode and restore encrypted 7z state
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . 'C:\Persist\scripts\lib.ps1'
+
+          if (-not $env:GH_PAT) { throw 'GH_PAT secret is empty.' }
+          if (-not $env:SESSION_ENC_KEY) { throw 'SESSION_ENC_KEY secret is empty.' }
+
+          $cfg = Get-RelayConfig
+          Ensure-VaultRelease
+          $assets = Get-ReleaseAssets
+          $hasState = @($assets | Where-Object { $_.name -eq $cfg.state_file }).Count -gt 0
+
+          $inputMode = ([string]$env:INPUT_MODE).Trim().ToLowerInvariant()
+          if (-not $inputMode) { $inputMode = 'auto' }
+
+          $bootMode = $inputMode
+          if ($inputMode -eq 'auto') {
+            if (-not $hasState) {
+              $bootMode = 'cold-fresh'
+            } else {
+              $flag = Get-Marker -MarkerName $cfg.flag_file
+              $cancel = Get-Marker -MarkerName $cfg.cancel_file
+              $isHandoff = $false
+              if ($flag -and $null -eq $cancel -and $flag.stage -eq 'dispatched') {
+                $ageMin = 0
+                if ($flag.created_at) {
+                  try {
+                    $dt = [DateTimeOffset]::Parse([string]$flag.created_at).UtcDateTime
+                    $ageMin = ([DateTime]::UtcNow - $dt).TotalMinutes
+                  } catch {
+                    $ageMin = 0
+                  }
+                }
+                if ($ageMin -lt 25) {
+                  $isHandoff = $true
+                }
+              }
+              $bootMode = if ($isHandoff) { 'handoff' } else { 'cold-restore' }
+            }
+          }
+
+          Write-Utf8NoBom -Path 'C:\Persist\control\boot-mode.txt' -Content $bootMode
+          Add-Content -Path $env:GITHUB_ENV -Value "BOOT_MODE=$bootMode"
+          Write-RelayLog "Determined boot mode: $bootMode (vault has state=$hasState, input=$inputMode)"
+
+          if ($bootMode -in @('cold-restore', 'handoff') -and $hasState) {
+            $dlDir = 'C:\Persist\control\restore_dl'
+            $stageDir = 'C:\Persist\restore_stage'
+            foreach ($d in @($dlDir, $stageDir)) {
+              if (Test-Path -LiteralPath $d) {
+                Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
+              }
+              New-Item -ItemType Directory -Path $d -Force | Out-Null
+            }
+
+            Write-RelayLog "Downloading encrypted state $($cfg.state_file) from $($cfg.vault_repo)..."
+            [void](Invoke-Gh -GhArgs @('release', 'download', $cfg.release_tag, '--repo', $cfg.vault_repo, '--pattern', $cfg.state_file, '--dir', $dlDir, '--clobber'))
+
+            $archivePath = Join-Path $dlDir $cfg.state_file
+            if (-not (Test-Path -LiteralPath $archivePath)) {
+              throw "Downloaded state file missing at $archivePath"
+            }
+
+            $sevenZip = Get-7zPath
+            $passArg = "-p$($env:SESSION_ENC_KEY)"
+            $outArg = "-o$stageDir"
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            & $sevenZip x -y $passArg $outArg $archivePath | Out-Null
+            $zRc = $LASTEXITCODE
+            $ErrorActionPreference = $prevEap
+            if ($zRc -ne 0) {
+              throw "7z decryption/extraction failed with exit code $zRc"
+            }
+
+            Copy-Item -Path (Join-Path $stageDir '*') -Destination 'C:\Persist\state\' -Recurse -Force
+            if (Test-Path -LiteralPath 'C:\Persist\state\auto-live.enabled') {
+              Copy-Item -LiteralPath 'C:\Persist\state\auto-live.enabled' -Destination 'C:\Persist\control\auto-live.enabled' -Force
+            }
+            Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $dlDir -Recurse -Force -ErrorAction SilentlyContinue
+            Write-RelayLog 'Decrypted and restored C:\Persist\state successfully.'
+          } else {
+            Write-RelayLog "Skipping 7z state extraction for boot mode '$bootMode'."
+          }
+
+      - name: 03b Setup Pagefile audio VDD W drive G drive junctions and TikTok Studio
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . 'C:\Persist\scripts\lib.ps1'
+
+          Write-RelayLog 'Ensuring Audio services (AudioEndpointBuilder, Audiosrv) stay active...'
+          foreach ($svcName in @('AudioEndpointBuilder', 'Audiosrv')) {
+            $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+            if ($svc) {
+              Set-Service -Name $svcName -StartupType Automatic -ErrorAction SilentlyContinue
+              if ($svc.Status -ne 'Running') {
+                Start-Service -Name $svcName -ErrorAction SilentlyContinue
+              }
+            }
+          }
+
+          Write-RelayLog 'Configuring 32 GB runtime Pagefile via NtCreatePagingFile and enabling MemoryCompression...'
+          $pfCs = '
+          using System;
+          using System.Runtime.InteropServices;
+
+          public static class PagefileNative {
+              [StructLayout(LayoutKind.Sequential)]
+              public struct LUID {
+                  public uint LowPart;
+                  public int HighPart;
+              }
+
+              [StructLayout(LayoutKind.Sequential)]
+              public struct LUID_AND_ATTRIBUTES {
+                  public LUID Luid;
+                  public uint Attributes;
+              }
+
+              [StructLayout(LayoutKind.Sequential)]
+              public struct TOKEN_PRIVILEGES {
+                  public uint PrivilegeCount;
+                  public LUID_AND_ATTRIBUTES Privileges;
+              }
+
+              [StructLayout(LayoutKind.Sequential)]
+              public struct UNICODE_STRING {
+                  public ushort Length;
+                  public ushort MaximumLength;
+                  public IntPtr Buffer;
+              }
+
+              [DllImport("kernel32.dll")]
+              public static extern IntPtr GetCurrentProcess();
+
+              [DllImport("kernel32.dll", SetLastError = true)]
+              public static extern bool CloseHandle(IntPtr hObject);
+
+              [DllImport("advapi32.dll", SetLastError = true)]
+              public static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+
+              [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              public static extern bool LookupPrivilegeValue(string lpSystemName, string lpName, out LUID lpLuid);
+
+              [DllImport("advapi32.dll", SetLastError = true)]
+              public static extern bool AdjustTokenPrivileges(IntPtr TokenHandle, bool DisableAllPrivileges, ref TOKEN_PRIVILEGES NewState, uint BufferLength, IntPtr PreviousState, IntPtr ReturnLength);
+
+              [DllImport("ntdll.dll")]
+              public static extern uint NtCreatePagingFile(ref UNICODE_STRING PageFileName, ref long MinimumSize, ref long MaximumSize, uint Priority);
+
+              public static uint Create(string ntPath, long minBytes, long maxBytes) {
+                  IntPtr hToken;
+                  if (!OpenProcessToken(GetCurrentProcess(), 0x0020 | 0x0008, out hToken)) {
+                      return 0xC0000022;
+                  }
+                  try {
+                      LUID luid;
+                      if (!LookupPrivilegeValue(null, "SeCreatePagefilePrivilege", out luid)) {
+                          return 0xC0000061;
+                      }
+                      TOKEN_PRIVILEGES tp = new TOKEN_PRIVILEGES();
+                      tp.PrivilegeCount = 1;
+                      tp.Privileges.Luid = luid;
+                      tp.Privileges.Attributes = 0x00000002;
+                      AdjustTokenPrivileges(hToken, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
+                  } finally {
+                      CloseHandle(hToken);
+                  }
+
+                  IntPtr buf = Marshal.StringToHGlobalUni(ntPath);
+                  try {
+                      UNICODE_STRING us = new UNICODE_STRING();
+                      us.Length = (ushort)(ntPath.Length * 2);
+                      us.MaximumLength = (ushort)((ntPath.Length + 1) * 2);
+                      us.Buffer = buf;
+                      long minSz = minBytes;
+                      long maxSz = maxBytes;
+                      return NtCreatePagingFile(ref us, ref minSz, ref maxSz, 0);
+                  } finally {
+                      Marshal.FreeHGlobal(buf);
+                  }
+              }
+          }
+          '
+          if (-not ('PagefileNative' -as [type])) {
+            Add-Type -TypeDefinition $pfCs -Language CSharp
+          }
+
+          $cDrive = Get-PSDrive -Name C
+          $freeBytes = [int64]$cDrive.Free
+          $reserveBytes = [int64]40 * 1GB
+          $availBytes = $freeBytes - $reserveBytes
+          $targetBytes = [int64]32 * 1GB
+          if ($availBytes -lt $targetBytes) {
+            $targetBytes = $availBytes
+          }
+          $targetBytes = [int64]([Math]::Floor($targetBytes / (4MB)) * 4MB)
+
+          if ($targetBytes -ge 1GB) {
+            $targetGb = [Math]::Round($targetBytes / 1GB, 2)
+            $status = [PagefileNative]::Create('\??\C:\pagefile.sys', $targetBytes, $targetBytes)
+            if ($status -eq 0) {
+              Write-RelayLog "Created runtime pagefile \??\C:\pagefile.sys (${targetGb} GB) without reboot."
+            } elseif ($status -eq 0xC0000035 -or $status -eq 0xC0000043) {
+              $existingMb = 0
+              Get-CimInstance -ClassName Win32_PageFileUsage -ErrorAction SilentlyContinue | ForEach-Object {
+                $existingMb += [int64]$_.AllocatedBaseSize
+              }
+              $existingBytes = $existingMb * 1MB
+              $deltaBytes = [int64]([Math]::Floor(($targetBytes - $existingBytes) / (4MB)) * 4MB)
+              if ($deltaBytes -ge 1GB) {
+                $s2 = [PagefileNative]::Create('\??\C:\pagefile-relay.sys', $deltaBytes, $deltaBytes)
+                $deltaGb = [Math]::Round($deltaBytes / 1GB, 2)
+                if ($s2 -eq 0) {
+                  Write-RelayLog "Primary C:\pagefile.sys active (${existingMb} MB); added \??\C:\pagefile-relay.sys (${deltaGb} GB)."
+                } else {
+                  Write-RelayLog ("Secondary pagefile NtCreatePagingFile returned 0x{0:X8}" -f $s2) 'WARN'
+                }
+              } else {
+                Write-RelayLog "Existing pagefile (${existingMb} MB) already covers target (${targetGb} GB)."
+              }
+            } else {
+              Write-RelayLog ("NtCreatePagingFile('\??\C:\pagefile.sys') returned 0x{0:X8}" -f $status) 'WARN'
+            }
+          } else {
+            $freeGb = [Math]::Round($freeBytes / 1GB, 2)
+            Write-RelayLog "Skipped 32 GB pagefile because C:\ free space (${freeGb} GB) minus 40 GB reserve is < 1 GB." 'WARN'
+          }
+
+          try {
+            Enable-MMAgent -MemoryCompression -ErrorAction Stop
+            Write-RelayLog 'Enabled MMAgent MemoryCompression.'
+          } catch {
+            Write-RelayLog "Enable-MMAgent warning: $_" 'WARN'
+          }
+
+          Write-RelayLog 'Installing rclone, winfsp, googlechrome, vb-cable, and vcredist140...'
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & choco install rclone winfsp googlechrome vb-cable vcredist140 -y --no-progress
+          $chocoRc = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
+          if ($chocoRc -ne 0) {
+            Write-RelayLog "Chocolatey returned exit code $chocoRc; verifying installed binaries..." 'WARN'
+          }
+
+          $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          $env:PATH = "$machinePath;$userPath"
+
+          Write-RelayLog 'Writing vdd_settings.xml and installing Virtual-Display-Driver...'
+          $vddXml = @(
+            '<?xml version="1.0" encoding="utf-8"?>',
+            '<vdd_settings>',
+            '  <monitors>',
+            '    <count>1</count>',
+            '  </monitors>',
+            '  <gpu>',
+            '    <friendlyname>default</friendlyname>',
+            '  </gpu>',
+            '  <global>',
+            '    <g_refresh_rate>60</g_refresh_rate>',
+            '  </global>',
+            '  <resolutions>',
+            '    <resolution>',
+            '      <width>1920</width>',
+            '      <height>1080</height>',
+            '      <refresh_rate>60</refresh_rate>',
+            '    </resolution>',
+            '    <resolution>',
+            '      <width>1280</width>',
+            '      <height>720</height>',
+            '      <refresh_rate>60</refresh_rate>',
+            '    </resolution>',
+            '  </resolutions>',
+            '  <colour>',
+            '    <SDR10bit>false</SDR10bit>',
+            '    <HDRPlus>false</HDRPlus>',
+            '    <logging>false</logging>',
+            '    <debuglogging>false</debuglogging>',
+            '    <custom_edid>false</custom_edid>',
+            '    <prevent_spoof>false</prevent_spoof>',
+            '    <edid_ceamode>false</edid_ceamode>',
+            '    <hardware_cursor>true</hardware_cursor>',
+            '  </colour>',
+            '</vdd_settings>'
+          ) -join "`r`n"
+          Write-Utf8NoBom -Path 'C:\IddSampleDriver\vdd_settings.xml' -Content $vddXml
+          Write-Utf8NoBom -Path 'C:\Tools\VDD\vdd_settings.xml' -Content $vddXml
+
+          try {
+            $vddRelease = Invoke-RestMethod -Uri 'https://api.github.com/repos/VirtualDrivers/Virtual-Display-Driver/releases/latest' -Headers @{ 'User-Agent' = 'win-studio-relay' } -TimeoutSec 15
+            $vddAsset = $vddRelease.assets | Where-Object { $_.name -match '\.(zip|exe)$' -and $_.name -notmatch 'arm64|x86' } | Select-Object -First 1
+            if ($vddAsset) {
+              $vddFile = Join-Path 'C:\Persist\control' $vddAsset.name
+              Invoke-WebRequest -Uri $vddAsset.browser_download_url -OutFile $vddFile -UseBasicParsing
+              if ($vddFile -like '*.exe') {
+                $pVdd = Start-Process -FilePath $vddFile -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
+                Write-RelayLog "Virtual-Display-Driver setup exited with code $($pVdd.ExitCode)"
+              } else {
+                Expand-Archive -LiteralPath $vddFile -DestinationPath 'C:\Tools\VDD' -Force
+                Write-Utf8NoBom -Path 'C:\Tools\VDD\vdd_settings.xml' -Content $vddXml
+                Get-ChildItem -LiteralPath 'C:\Tools\VDD' -Filter '*.cer' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+                  Import-Certificate -FilePath $_.FullName -CertStoreLocation 'Cert:\LocalMachine\Root' -ErrorAction SilentlyContinue | Out-Null
+                  Import-Certificate -FilePath $_.FullName -CertStoreLocation 'Cert:\LocalMachine\TrustedPublisher' -ErrorAction SilentlyContinue | Out-Null
+                }
+                $infFile = Get-ChildItem -LiteralPath 'C:\Tools\VDD' -Filter '*.inf' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($infFile) {
+                  $nefcon = Get-ChildItem -LiteralPath 'C:\Tools\VDD' -Filter 'nefcon*.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+                  $devcon = Get-ChildItem -LiteralPath 'C:\Tools\VDD' -Filter 'devcon*.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+                  if ($nefcon) {
+                    & $nefcon.FullName --create-device-node --hardware-id 'Root\MttVDD' --class-name 'Display' --class-guid '4d36e968-e325-11ce-bfc1-08002be10318' 2>$null | Out-Null
+                  } elseif ($devcon) {
+                    & $devcon.FullName install $infFile.FullName 'Root\MttVDD' 2>$null | Out-Null
+                  }
+                  & pnputil.exe /add-driver $infFile.FullName /install 2>$null | Out-Null
+                }
+              }
+              Remove-Item -LiteralPath $vddFile -Force -ErrorAction SilentlyContinue
+            }
+          } catch {
+            Write-RelayLog "Virtual-Display-Driver install warning: $_" 'WARN'
+          }
+
+          Write-RelayLog 'Configuring display resolutions (1280x720@60Hz / 1920x1080@60Hz) via Win32 ChangeDisplaySettingsEx...'
+          $dispCs = '
+          using System;
+          using System.Runtime.InteropServices;
+
+          public static class DisplayNative {
+              [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+              public struct DISPLAY_DEVICE {
+                  public int cb;
+                  [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+                  public string DeviceName;
+                  [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+                  public string DeviceString;
+                  public uint StateFlags;
+                  [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+                  public string DeviceID;
+                  [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+                  public string DeviceKey;
+              }
+
+              [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+              public struct DEVMODE {
+                  [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+                  public string dmDeviceName;
+                  public ushort dmSpecVersion;
+                  public ushort dmDriverVersion;
+                  public ushort dmSize;
+                  public ushort dmDriverExtra;
+                  public uint dmFields;
+                  public int dmPositionX;
+                  public int dmPositionY;
+                  public uint dmDisplayOrientation;
+                  public uint dmDisplayFixedOutput;
+                  public short dmColor;
+                  public short dmDuplex;
+                  public short dmYResolution;
+                  public short dmTTOption;
+                  public short dmCollate;
+                  [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+                  public string dmFormName;
+                  public ushort dmLogPixels;
+                  public uint dmBitsPerPel;
+                  public uint dmPelsWidth;
+                  public uint dmPelsHeight;
+                  public uint dmDisplayFlags;
+                  public uint dmDisplayFrequency;
+                  public uint dmICMMethod;
+                  public uint dmICMIntent;
+                  public uint dmMediaType;
+                  public uint dmDitherType;
+                  public uint dmReserved1;
+                  public uint dmReserved2;
+                  public uint dmPanningWidth;
+                  public uint dmPanningHeight;
+              }
+
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+              public static extern bool EnumDisplayDevices(string lpDevice, uint iDevNum, ref DISPLAY_DEVICE lpDisplayDevice, uint dwFlags);
+
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+              public static extern bool EnumDisplaySettings(string lpszDeviceName, int iModeNum, ref DEVMODE lpDevMode);
+
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+              public static extern int ChangeDisplaySettingsEx(string lpszDeviceName, ref DEVMODE lpDevMode, IntPtr hwnd, uint dwflags, IntPtr lParam);
+
+              public static string ApplyMode(string deviceName, uint width, uint height, uint freq) {
+                  DEVMODE dm = new DEVMODE();
+                  dm.dmSize = (ushort)Marshal.SizeOf(typeof(DEVMODE));
+                  if (!EnumDisplaySettings(deviceName, -1, ref dm)) {
+                      if (!EnumDisplaySettings(deviceName, 0, ref dm)) {
+                          return "EnumDisplaySettings failed";
+                      }
+                  }
+                  dm.dmBitsPerPel = 32;
+                  dm.dmPelsWidth = width;
+                  dm.dmPelsHeight = height;
+                  dm.dmDisplayFrequency = freq;
+                  dm.dmFields = 0x00040000 | 0x00080000 | 0x00100000 | 0x00400000;
+                  int rc = ChangeDisplaySettingsEx(deviceName, ref dm, IntPtr.Zero, 0x00000001, IntPtr.Zero);
+                  return "rc=" + rc.ToString();
+              }
+
+              public static void ConfigureAll() {
+                  for (uint i = 0; i < 8; i++) {
+                      DISPLAY_DEVICE dd = new DISPLAY_DEVICE();
+                      dd.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE));
+                      if (!EnumDisplayDevices(null, i, ref dd, 0)) break;
+                      if ((dd.StateFlags & 0x00000001) == 0) continue;
+                      string r1 = ApplyMode(dd.DeviceName, 1920, 1080, 60);
+                      if (r1 != "rc=0") {
+                          ApplyMode(dd.DeviceName, 1280, 720, 60);
+                      }
+                  }
+              }
+          }
+          '
+          if (-not ('DisplayNative' -as [type])) {
+            Add-Type -TypeDefinition $dispCs -Language CSharp
+          }
+          try {
+            [DisplayNative]::ConfigureAll()
+            Write-RelayLog 'Applied ChangeDisplaySettingsEx modes (1920x1080@60Hz / 1280x720@60Hz).'
+          } catch {
+            Write-RelayLog "ChangeDisplaySettingsEx warning: $_" 'WARN'
+          }
+
+          Write-RelayLog 'Unmuting and setting all CoreAudio render/capture endpoints to 100% via IAudioEndpointVolume...'
+          $audioCs = '
+          using System;
+          using System.Runtime.InteropServices;
+
+          public static class CoreAudioNative {
+              [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+              private class MMDeviceEnumerator {}
+
+              [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+              private interface IMMDeviceEnumerator {
+                  [PreserveSig] int EnumAudioEndpoints(int dataFlow, int dwStateMask, out IMMDeviceCollection ppDevices);
+                  [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppEndpoint);
+                  [PreserveSig] int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string pwstrId, out IMMDevice ppDevice);
+                  [PreserveSig] int RegisterEndpointNotificationCallback(IntPtr pClient);
+                  [PreserveSig] int UnregisterEndpointNotificationCallback(IntPtr pClient);
+              }
+
+              [Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+              private interface IMMDeviceCollection {
+                  [PreserveSig] int GetCount(out uint pcDevices);
+                  [PreserveSig] int Item(uint nDevice, out IMMDevice ppDevice);
+              }
+
+              [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+              private interface IMMDevice {
+                  [PreserveSig] int Activate(ref Guid iid, uint dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+                  [PreserveSig] int OpenPropertyStore(uint stgmAccess, out IntPtr ppProperties);
+                  [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
+                  [PreserveSig] int GetState(out uint pdwState);
+              }
+
+              [Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+              private interface IAudioEndpointVolume {
+                  [PreserveSig] int RegisterControlChangeNotify(IntPtr pNotify);
+                  [PreserveSig] int UnregisterControlChangeNotify(IntPtr pNotify);
+                  [PreserveSig] int GetChannelCount(out uint pnChannelCount);
+                  [PreserveSig] int SetMasterVolumeLevel(float fLevelDB, ref Guid pguidEventContext);
+                  [PreserveSig] int SetMasterVolumeLevelScalar(float fLevel, ref Guid pguidEventContext);
+                  [PreserveSig] int GetMasterVolumeLevel(out float pfLevelDB);
+                  [PreserveSig] int GetMasterVolumeLevelScalar(out float pfLevel);
+                  [PreserveSig] int SetChannelVolumeLevel(uint nChannel, float fLevelDB, ref Guid pguidEventContext);
+                  [PreserveSig] int SetChannelVolumeLevelScalar(uint nChannel, float fLevel, ref Guid pguidEventContext);
+                  [PreserveSig] int GetChannelVolumeLevel(uint nChannel, out float pfLevelDB);
+                  [PreserveSig] int GetChannelVolumeLevelScalar(uint nChannel, out float pfLevel);
+                  [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, ref Guid pguidEventContext);
+                  [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool pbMute);
+              }
+
+              public static int UnmuteAndMaxAll() {
+                  int touched = 0;
+                  IMMDeviceEnumerator enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumerator());
+                  IMMDeviceCollection collection;
+                  if (enumerator.EnumAudioEndpoints(2, 1, out collection) != 0 || collection == null) {
+                      return 0;
+                  }
+                  uint count;
+                  collection.GetCount(out count);
+                  Guid iidEpv = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
+                  Guid ctx = Guid.Empty;
+                  for (uint i = 0; i < count; i++) {
+                      IMMDevice dev;
+                      if (collection.Item(i, out dev) == 0 && dev != null) {
+                          object obj;
+                          if (dev.Activate(ref iidEpv, 23, IntPtr.Zero, out obj) == 0 && obj != null) {
+                              IAudioEndpointVolume epv = (IAudioEndpointVolume)obj;
+                              epv.SetMute(false, ref ctx);
+                              epv.SetMasterVolumeLevelScalar(1.0f, ref ctx);
+                              touched++;
+                          }
+                      }
+                  }
+                  return touched;
+              }
+          }
+          '
+          if (-not ('CoreAudioNative' -as [type])) {
+            Add-Type -TypeDefinition $audioCs -Language CSharp
+          }
+          try {
+            $audioCount = [CoreAudioNative]::UnmuteAndMaxAll()
+            Write-RelayLog "Unmuted and set 100% volume on $audioCount CoreAudio endpoint(s)."
+          } catch {
+            Write-RelayLog "CoreAudio endpoint setup warning: $_" 'WARN'
+          }
+
+          Write-RelayLog 'Creating and mounting 64 GB Dynamic VHDX on W:\...'
+          $vhdxPath = 'C:\WinStudio\ramdisk.vhdx'
+          $dpScriptPath = 'C:\Persist\control\diskpart-w.txt'
+          if (-not (Test-Path -LiteralPath $vhdxPath)) {
+            $dpLines = @(
+              "create vdisk file=`"$vhdxPath`" maximum=65536 type=expandable",
+              "select vdisk file=`"$vhdxPath`"",
+              'attach vdisk',
+              'create partition primary',
+              'format fs=ntfs quick label="WinStudioW"',
+              'assign letter=W'
+            ) -join "`r`n"
+          } else {
+            $dpLines = @(
+              "select vdisk file=`"$vhdxPath`"",
+              'attach vdisk',
+              'select partition 1',
+              'assign letter=W'
+            ) -join "`r`n"
+          }
+          Write-Utf8NoBom -Path $dpScriptPath -Content $dpLines
+          if (-not (Test-Path -LiteralPath 'W:\')) {
+            $prevDp = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            $dpOut = & diskpart.exe /s $dpScriptPath 2>&1
+            $dpRc = $LASTEXITCODE
+            $ErrorActionPreference = $prevDp
+            if ($dpRc -ne 0 -or -not (Test-Path -LiteralPath 'W:\')) {
+              throw "diskpart W:\ setup failed ($dpRc): $dpOut"
+            }
+          }
+
+          foreach ($wDir in @(
+            'W:\Profiles',
+            'W:\Profiles\ChromeData',
+            'W:\Profiles\TikTokStudio',
+            'W:\Profiles\TikTokStudio\Roaming',
+            'W:\Profiles\TikTokStudio\Local',
+            'W:\Profiles\TelegramData',
+            'W:\RAM',
+            'W:\RAM\ChromeCache',
+            'W:\Temp'
+          )) {
+            if (-not (Test-Path -LiteralPath $wDir)) {
+              New-Item -ItemType Directory -Path $wDir -Force | Out-Null
+            }
+          }
+
+          $rcloneConfTarget = Get-RcloneConfPath
+          $rcloneConfDir = Split-Path -Parent $rcloneConfTarget
+          if (-not (Test-Path -LiteralPath $rcloneConfDir)) {
+            New-Item -ItemType Directory -Path $rcloneConfDir -Force | Out-Null
+          }
+          $restoredRclone = 'C:\Persist\state\rclone.conf'
+          if ($env:RCLONE_CONF_B64) {
+            $decodedBytes = [Convert]::FromBase64String(([string]$env:RCLONE_CONF_B64).Trim())
+            $decodedConf = [System.Text.Encoding]::UTF8.GetString($decodedBytes)
+            Write-Utf8NoBom -Path $rcloneConfTarget -Content $decodedConf
+            Write-Utf8NoBom -Path $restoredRclone -Content $decodedConf
+            Write-RelayLog 'Restored rclone.conf from RCLONE_CONF_B64.'
+          } elseif (Test-Path -LiteralPath $restoredRclone) {
+            Copy-Item -LiteralPath $restoredRclone -Destination $rcloneConfTarget -Force
+            Write-RelayLog 'Restored rclone.conf from vault state.'
+          } else {
+            throw 'rclone.conf missing: neither RCLONE_CONF_B64 secret nor restored vault rclone.conf found.'
+          }
+
+          Write-RelayLog 'Starting Google Drive mount supervisor (G:\)...'
+          Start-Detached -TaskName 'RelayMountGDrive' -Exe 'powershell.exe' -Arguments '-NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\mount-gdrive.ps1"'
+
+          $gReady = $false
+          for ($i = 1; $i -le 30; $i++) {
+            if (Test-Path -LiteralPath 'G:\') {
+              try {
+                $rcResp = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:5572/rc/noop' -TimeoutSec 2
+                if ($rcResp) {
+                  $gReady = $true
+                  break
+                }
+              } catch {
+              }
+            }
+            Start-Sleep -Seconds 2
+          }
+          if (-not $gReady) {
+            throw 'G:\ Google Drive mount or rclone RC (127.0.0.1:5572) did not become ready within 60s.'
+          }
+          Write-RelayLog 'G:\ Google Drive mount is online and RC is responding.'
+
+          foreach ($gDir in @(
+            'G:\WinStudio',
+            'G:\WinStudio\Profiles',
+            'G:\WinStudio\Profiles\studio',
+            'G:\WinStudio\RAM',
+            'G:\WinStudio\RAM\studio',
+            'G:\WinStudio\Stream',
+            'G:\WinStudio\Storage',
+            'G:\WinStudio\Storage\Installers'
+          )) {
+            if (-not (Test-Path -LiteralPath $gDir)) {
+              New-Item -ItemType Directory -Path $gDir -Force | Out-Null
+            }
+          }
+
+          Write-RelayLog 'Restoring profiles from G:\ to W:\...'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\Persist\scripts\sync-profiles.ps1' -Direction down
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath 'W:\.restored-ok')) {
+            throw 'Profile restore down failed or W:\.restored-ok was not created.'
+          }
+
+          Write-RelayLog 'Linking AppData folders to W:\Profiles via NTFS Directory Junctions (mklink /J)...'
+          $roamingBase = 'C:\Users\runneradmin\AppData\Roaming'
+          $localBase = 'C:\Users\runneradmin\AppData\Local'
+          Ensure-JunctionLink -LinkPath (Join-Path $roamingBase 'TikTok LIVE Studio') -TargetPath 'W:\Profiles\TikTokStudio\Roaming'
+          Ensure-JunctionLink -LinkPath (Join-Path $localBase 'TikTok LIVE Studio') -TargetPath 'W:\Profiles\TikTokStudio\Local'
+          Ensure-JunctionLink -LinkPath (Join-Path $roamingBase 'Telegram Desktop') -TargetPath 'W:\Profiles\TelegramData'
+
+          Write-RelayLog 'Checking/installing TikTok LIVE Studio.exe and caching installer in G:\...'
+          $gInstaller = 'G:\WinStudio\Storage\Installers\TikTokLIVEStudioSetup.exe'
+          $studioExe = Find-TikTokStudioExe
+
+          if (-not $studioExe) {
+            $localSetup = 'C:\Persist\control\TikTokLIVEStudioSetup.exe'
+            if ((Test-Path -LiteralPath $gInstaller) -and ((Get-Item -LiteralPath $gInstaller).Length -gt 20MB)) {
+              Write-RelayLog "Found cached installer at $gInstaller; copying locally..."
+              Copy-Item -LiteralPath $gInstaller -Destination $localSetup -Force
+            } else {
+              Write-RelayLog 'Downloading TikTok LIVE Studio installer...'
+              try {
+                $dlPage = Invoke-WebRequest -Uri 'https://www.tiktok.com/studio/download' -Headers @{ 'User-Agent' = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' } -UseBasicParsing -TimeoutSec 20
+                if ($dlPage.Content -match '(https://[^"''\s\\]+TikTok[^"''\s\\]*\.exe[^"''\s\\]*)') {
+                  $setupUrl = $Matches[1] -replace '\\u002F', '/'
+                  Invoke-WebRequest -Uri $setupUrl -OutFile $localSetup -UseBasicParsing -TimeoutSec 120
+                }
+              } catch {
+                Write-RelayLog "TikTok Studio web download check warning: $_" 'WARN'
+              }
+              if ((Test-Path -LiteralPath $localSetup) -and ((Get-Item -LiteralPath $localSetup).Length -gt 20MB)) {
+                Copy-Item -LiteralPath $localSetup -Destination $gInstaller -Force
+                Write-RelayLog "Cached TikTok LIVE Studio installer to $gInstaller."
+              }
+            }
+
+            if ((Test-Path -LiteralPath $localSetup) -and ((Get-Item -LiteralPath $localSetup).Length -gt 20MB)) {
+              Write-RelayLog 'Running TikTokLIVEStudioSetup.exe silently (/S)...'
+              $pTik = Start-Process -FilePath $localSetup -ArgumentList '/S' -Wait -PassThru
+              Write-RelayLog "TikTok LIVE Studio setup exited with code $($pTik.ExitCode)"
+              Remove-Item -LiteralPath $localSetup -Force -ErrorAction SilentlyContinue
+            }
+            $studioExe = Find-TikTokStudioExe
+            if (-not $studioExe -and (Get-Command 'winget.exe' -ErrorAction SilentlyContinue)) {
+              $prevWg = $ErrorActionPreference
+              $ErrorActionPreference = 'Continue'
+              & winget.exe install --id 'ByteDance.TikTokLIVEStudio' -e --silent --accept-package-agreements --accept-source-agreements 2>&1 | Out-Null
+              $ErrorActionPreference = $prevWg
+              $studioExe = Find-TikTokStudioExe
+            }
+          }
+
+          if ($studioExe) {
+            Write-RelayLog "TikTok LIVE Studio verified at: $studioExe"
+          } else {
+            Write-RelayLog "TikTok LIVE Studio.exe not yet installed; place installer at $gInstaller or install via RDP." 'WARN'
+          }
+
+          Ensure-JunctionLink -LinkPath (Join-Path $roamingBase 'TikTok LIVE Studio') -TargetPath 'W:\Profiles\TikTokStudio\Roaming'
+          Ensure-JunctionLink -LinkPath (Join-Path $localBase 'TikTok LIVE Studio') -TargetPath 'W:\Profiles\TikTokStudio\Local'
+          Ensure-JunctionLink -LinkPath (Join-Path $roamingBase 'Telegram Desktop') -TargetPath 'W:\Profiles\TelegramData'
+
+          Write-RelayLog 'Starting SYSTEM daemon and 60s live sync-daemon...'
+          Start-Detached -TaskName 'RelaySystemDaemon' -Exe 'powershell.exe' -Arguments '-NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\daemon.ps1"' -AsSystem
+          Start-Detached -TaskName 'RelaySyncDaemon' -Exe 'powershell.exe' -Arguments '-NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\sync-daemon.ps1"'
+          Write-RelayLog 'Step 03b completed successfully.'
+
+      - name: 04 Launch apps in user session, start agents, and handoff Tailscale IP
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . 'C:\Persist\scripts\lib.ps1'
+
+          $cfg = Get-RelayConfig
+          $bootMode = [System.IO.File]::ReadAllText('C:\Persist\control\boot-mode.txt').Trim()
+
+          Ensure-ConsoleSession
+          Write-RelayLog 'Launching browser and restored apps in interactive user session...'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\Persist\scripts\launch-apps.ps1'
+
+          Write-RelayLog 'Starting studio-agent.ps1 (STA UI Automation) in interactive user session...'
+          Invoke-InUserSession -TaskName 'RelayStudioAgent' -Exe 'powershell.exe' -Arguments '-STA -NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\studio-agent.ps1"'
+
+          if ($bootMode -eq 'handoff') {
+            Write-RelayLog 'Boot mode is handoff: signaling partner that new studio machine is ready for Tailscale IP...'
+            Send-Marker -MarkerName $cfg.flag_file -Data @{
+              stage      = 'ready'
+              to_repo    = $cfg.this_repo
+              to_run_id  = $cfg.gh_run_id
+              created_at = (Get-Date).ToUniversalTime().ToString('o')
+            }
+
+            $waitSec = [int]$cfg.release_wait_sec
+            $pollSec = [int]$cfg.poll_sec
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $released = $false
+
+            while ($sw.Elapsed.TotalSeconds -lt $waitSec) {
+              $cancel = Get-Marker -MarkerName $cfg.cancel_file
+              if ($cancel) {
+                throw 'Partner sent cancel marker during handoff wait.'
+              }
+              $relMarker = Get-Marker -MarkerName $cfg.released_file
+              if ($relMarker) {
+                $released = $true
+                Write-RelayLog "Received $($cfg.released_file) marker from partner after $([Math]::Round($sw.Elapsed.TotalSeconds, 1))s."
+                break
+              }
+              Sleep-Poll -Seconds $pollSec
+            }
+
+            if (-not $released) {
+              Write-RelayLog "Timed out waiting ${waitSec}s for $($cfg.released_file); proceeding with failover Tailscale takeover." 'WARN'
+            }
+
+            $settleSec = [int]$cfg.handoff_settle_sec
+            Write-RelayLog "Settling ${settleSec}s before starting Tailscale..."
+            Start-Sleep -Seconds $settleSec
+            $tsIp = Start-TailscaleNow
+          } else {
+            Write-RelayLog "Boot mode is '$bootMode': starting Tailscale immediately..."
+            $tsIp = Start-TailscaleNow
+          }
+
+          Remove-Marker -MarkerName $cfg.flag_file
+          Remove-Marker -MarkerName $cfg.released_file
+          Remove-Marker -MarkerName $cfg.cancel_file
+
+          $autoLive = Test-Path -LiteralPath 'C:\Persist\control\auto-live.enabled'
+          Write-RelayLog '================ STUDIO MACHINE SUMMARY ================'
+          Write-RelayLog "Boot Mode      : $bootMode"
+          Write-RelayLog "Tailscale Host : $($cfg.ts_hostname)"
+          Write-RelayLog "Tailscale IP   : $tsIp"
+          Write-RelayLog "RDP Address    : ${tsIp}:3389 (user: runneradmin)"
+          Write-RelayLog "Auto-LIVE      : $autoLive"
+          Write-RelayLog '========================================================'
+
+      - name: Cancel handoff on boot failure
+        if: failure()
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if (Test-Path -LiteralPath 'C:\Persist\scripts\lib.ps1') {
+            . 'C:\Persist\scripts\lib.ps1'
+            $cfg = Get-RelayConfig
+            $bootMode = ''
+            if (Test-Path -LiteralPath 'C:\Persist\control\boot-mode.txt') {
+              $bootMode = [System.IO.File]::ReadAllText('C:\Persist\control\boot-mode.txt').Trim()
+            }
+            $tsReady = Test-Path -LiteralPath 'C:\Persist\control\tailscale-ready.flag'
+            if ($bootMode -eq 'handoff' -and -not $tsReady) {
+              Write-RelayLog 'Boot failed before Tailscale takeover; sending cancel marker to preserve partner studio...' 'ERROR'
+              try {
+                Send-Marker -MarkerName $cfg.cancel_file -Data @{
+                  reason = 'boot-failed'
+                  repo   = $cfg.this_repo
+                  run_id = $cfg.gh_run_id
+                }
+              } catch {
+                Write-RelayLog "Failed to send cancel marker: $_" 'ERROR'
+              }
+            }
+            Stop-TailscaleNow
+            Write-Utf8NoBom -Path 'C:\Persist\control\shutdown.flag' -Content 'boot-failure'
+          }
+
+      - name: 05 Run 24-7 session loop, live monitor, and handle auto or manual switch
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . 'C:\Persist\scripts\lib.ps1'
+
+          $cfg = Get-RelayConfig
+          $sessionStart = [DateTime]::UtcNow
+          $durationMin = [double]$cfg.duration_min
+          $preSaveMin = [double]$cfg.pre_save_min
+          $switchAtMin = [Math]::Max(1, $durationMin - $preSaveMin)
+          $pollSec = [int]$cfg.poll_sec
+          $safetySec = [int]$cfg.handoff_safety_sec
+          $sevenZip = Get-7zPath
+
+          function New-PackedEncryptedState {
+            param([string]$OutArchive = 'C:\Persist\control\studio-state.7z')
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\Persist\scripts\scan.ps1'
+            $confPath = Get-RcloneConfPath
+            if (Test-Path -LiteralPath $confPath) {
+              Copy-Item -LiteralPath $confPath -Destination 'C:\Persist\state\rclone.conf' -Force
+            }
+            $autoLiveFlag = 'C:\Persist\control\auto-live.enabled'
+            $stateAutoLive = 'C:\Persist\state\auto-live.enabled'
+            if (Test-Path -LiteralPath $autoLiveFlag) {
+              Copy-Item -LiteralPath $autoLiveFlag -Destination $stateAutoLive -Force
+            } elseif (Test-Path -LiteralPath $stateAutoLive) {
+              Remove-Item -LiteralPath $stateAutoLive -Force -ErrorAction SilentlyContinue
+            }
+
+            $meta = @{
+              saved_at    = (Get-Date).ToUniversalTime().ToString('o')
+              repo        = $cfg.this_repo
+              run_id      = $cfg.gh_run_id
+              ts_hostname = $cfg.ts_hostname
+            }
+            Write-Utf8NoBom -Path 'C:\Persist\state\machine-meta.json' -Content (ConvertTo-Json -InputObject $meta -Depth 4)
+
+            if (Test-Path -LiteralPath $OutArchive) {
+              Remove-Item -LiteralPath $OutArchive -Force -ErrorAction SilentlyContinue
+            }
+            $passArg = "-p$($env:SESSION_ENC_KEY)"
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            & $sevenZip a -t7z -mx=3 -mhe=on $passArg $OutArchive 'C:\Persist\state\*' | Out-Null
+            $zRc = $LASTEXITCODE
+            $ErrorActionPreference = $prevEap
+            if ($zRc -ne 0 -or -not (Test-Path -LiteralPath $OutArchive)) {
+              throw "7z pack failed with code $zRc"
+            }
+            return $OutArchive
+          }
+
+          function Invoke-ZeroClosureHandoff {
+            param([string]$Reason = 'scheduled')
+            Write-RelayLog "Initiating Zero-App-Closure Studio Handoff (reason=$Reason) -> partner=$($cfg.partner_repo)..."
+            Write-Utf8NoBom -Path 'C:\Persist\control\request.status' -Content 'Handoff started: taking VSS snapshot and saving state...'
+
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\Persist\scripts\scan.ps1'
+            Invoke-FinalSync
+            $archive = New-PackedEncryptedState
+            Publish-State -ArchivePath $archive
+
+            Remove-Marker -MarkerName $cfg.cancel_file
+            Remove-Marker -MarkerName $cfg.released_file
+            Send-Marker -MarkerName $cfg.flag_file -Data @{
+              stage       = 'dispatched'
+              from_repo   = $cfg.this_repo
+              to_repo     = $cfg.partner_repo
+              from_run_id = $cfg.gh_run_id
+              reason      = $Reason
+              created_at  = (Get-Date).ToUniversalTime().ToString('o')
+            }
+
+            $dispatchPayload = @{
+              event_type     = $cfg.event_type
+              client_payload = @{
+                mode         = 'handoff'
+                from_repo    = $cfg.this_repo
+                from_run_id  = $cfg.gh_run_id
+                duration_min = [string]$cfg.duration_min
+              }
+            }
+            $payloadPath = 'C:\Persist\control\dispatch-payload.json'
+            Write-Utf8NoBom -Path $payloadPath -Content (ConvertTo-Json -InputObject $dispatchPayload -Depth 6)
+
+            Write-RelayLog "Triggering repository_dispatch '$($cfg.event_type)' on $($cfg.partner_repo)..."
+            [void](Invoke-Gh -GhArgs @('api', "repos/$($cfg.partner_repo)/dispatches", '--method', 'POST', '--input', $payloadPath))
+            Write-Utf8NoBom -Path 'C:\Persist\control\request.status' -Content "Dispatched $($cfg.partner_repo). Waiting for partner boot..."
+
+            $handoffSw = [System.Diagnostics.Stopwatch]::StartNew()
+            $partnerReady = $false
+            $maxWaitSec = 840
+
+            while ($handoffSw.Elapsed.TotalSeconds -lt $maxWaitSec) {
+              $totalElapsedMin = ([DateTime]::UtcNow - $sessionStart).TotalMinutes
+              if ($totalElapsedMin -ge 354) {
+                Write-RelayLog 'Approaching hard 358-minute GitHub job timeout; forcing safe release.' 'WARN'
+                break
+              }
+
+              $cancel = Get-Marker -MarkerName $cfg.cancel_file
+              if ($cancel) {
+                Write-RelayLog 'Partner reported boot failure (cancel marker). Resuming current studio machine!' 'ERROR'
+                Remove-Marker -MarkerName $cfg.cancel_file
+                Remove-Marker -MarkerName $cfg.flag_file
+                Remove-Item -LiteralPath 'C:\Persist\control\sync.pause' -Force -ErrorAction SilentlyContinue
+                Write-Utf8NoBom -Path 'C:\Persist\control\request.status' -Content 'CANCELLED: Partner boot failed; current studio stayed active.'
+                return $false
+              }
+
+              $flag = Get-Marker -MarkerName $cfg.flag_file
+              if ($flag -and $flag.stage -eq 'ready') {
+                Write-RelayLog "Partner signaled READY after $([Math]::Round($handoffSw.Elapsed.TotalSeconds, 1))s."
+                $partnerReady = $true
+                break
+              }
+
+              Sleep-Poll -Seconds $pollSec
+            }
+
+            if (-not $partnerReady) {
+              Write-RelayLog 'Timed out waiting for partner ready signal; executing safe release anyway.' 'WARN'
+            }
+
+            Stop-TailscaleNow
+            Write-RelayLog "Waiting HANDOFF_SAFETY_SEC=${safetySec}s before publishing $($cfg.released_file)..."
+            Start-Sleep -Seconds $safetySec
+            Send-Marker -MarkerName $cfg.released_file -Data @{
+              from_repo   = $cfg.this_repo
+              from_run_id = $cfg.gh_run_id
+              released_at = (Get-Date).ToUniversalTime().ToString('o')
+            }
+
+            Write-RelayLog 'Tailscale IP released; signaling switching.flag for safe End LIVE...'
+            Write-Utf8NoBom -Path 'C:\Persist\control\switching.flag' -Content ((Get-Date).ToUniversalTime().ToString('o'))
+
+            $endSw = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($endSw.Elapsed.TotalSeconds -lt 25) {
+              if (Test-Path -LiteralPath 'C:\Persist\control\end-live-done.flag') {
+                Write-RelayLog 'studio-agent.ps1 completed safe End LIVE.'
+                break
+              }
+              Start-Sleep -Seconds 1
+            }
+
+            [void](Wait-RcloneFlush -TimeoutSec 60)
+            Write-Utf8NoBom -Path 'C:\Persist\control\shutdown.flag' -Content ((Get-Date).ToUniversalTime().ToString('o'))
+            Write-Utf8NoBom -Path 'C:\Persist\control\request.status' -Content 'DONE: Zero-App-Closure studio handoff completed cleanly.'
+            Start-Sleep -Seconds 3
+            return $true
+          }
+
+          Write-RelayLog "Studio session loop active (duration=${durationMin}m, switchAt=${switchAtMin}m, poll=${pollSec}s)."
+          $lastCheckpoint = [DateTime]::UtcNow
+          $lastHealthCheck = [DateTime]::UtcNow
+          $cooldownUntil = [DateTime]::MinValue
+
+          while ($true) {
+            $now = [DateTime]::UtcNow
+            $elapsedMin = ($now - $sessionStart).TotalMinutes
+
+            if (Test-Path -LiteralPath 'C:\Persist\control\save.req') {
+              Write-RelayLog 'Manual Save Machine Now request detected.'
+              try {
+                Write-Utf8NoBom -Path 'C:\Persist\control\request.status' -Content 'Saving profiles to G:\ and uploading encrypted state...'
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\Persist\scripts\sync-profiles.ps1' -Direction up
+                [void](Wait-RcloneFlush -TimeoutSec 60)
+                $arch = New-PackedEncryptedState
+                Publish-State -ArchivePath $arch
+                Write-Utf8NoBom -Path 'C:\Persist\control\request.status' -Content "DONE: State saved at $((Get-Date).ToUniversalTime().ToString('HH:mm:ss')) UTC"
+              } catch {
+                Write-RelayLog "Manual save failed: $_" 'ERROR'
+                Write-Utf8NoBom -Path 'C:\Persist\control\request.status' -Content "ERROR: $_"
+              } finally {
+                Remove-Item -LiteralPath 'C:\Persist\control\save.req' -Force -ErrorAction SilentlyContinue
+              }
+            }
+
+            $manualSwitch = Test-Path -LiteralPath 'C:\Persist\control\switch.req'
+            $autoSwitch = ($elapsedMin -ge $switchAtMin) -and ($now -ge $cooldownUntil)
+
+            if ($manualSwitch -or $autoSwitch) {
+              $reason = if ($manualSwitch) { 'manual' } else { 'scheduled' }
+              Remove-Item -LiteralPath 'C:\Persist\control\switch.req' -Force -ErrorAction SilentlyContinue
+              $switched = Invoke-ZeroClosureHandoff -Reason $reason
+              if ($switched) {
+                Write-RelayLog 'Exiting studio session cleanly after handoff.'
+                break
+              }
+              $cooldownUntil = [DateTime]::UtcNow.AddMinutes(3)
+              if ($elapsedMin -ge 350) {
+                Write-RelayLog 'Near timeout after cancelled handoff; saving final backup and exiting.' 'WARN'
+                Invoke-FinalSync
+                $arch = New-PackedEncryptedState
+                Publish-State -ArchivePath $arch
+                Write-Utf8NoBom -Path 'C:\Persist\control\shutdown.flag' -Content 'timeout-exit'
+                break
+              }
+            }
+
+            if (($now - $lastCheckpoint).TotalMinutes -ge 25) {
+              $lastCheckpoint = $now
+              try {
+                if (-not (Test-Path -LiteralPath 'C:\Persist\control\sync.pause')) {
+                  $arch = New-PackedEncryptedState
+                  Publish-State -ArchivePath $arch
+                  Write-RelayLog "Periodic 25m checkpoint uploaded (elapsed=$([Math]::Round($elapsedMin, 1))m)."
+                }
+              } catch {
+                Write-RelayLog "Periodic checkpoint warning: $_" 'WARN'
+              }
+            }
+
+            if (($now - $lastHealthCheck).TotalSeconds -ge 60) {
+              $lastHealthCheck = $now
+              try {
+                if (-not (Test-Path -LiteralPath 'G:\')) {
+                  Write-RelayLog 'Health check: G:\ unavailable; ensuring mount-gdrive.ps1 is running...' 'WARN'
+                  Start-Detached -TaskName 'RelayMountGDrive' -Exe 'powershell.exe' -Arguments '-NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\mount-gdrive.ps1"'
+                }
+                $tAgent = Get-ScheduledTask -TaskName 'RelayStudioAgent' -ErrorAction SilentlyContinue
+                if (-not $tAgent -or $tAgent.State -ne 'Running') {
+                  if (-not (Test-Path -LiteralPath 'C:\Persist\control\switching.flag')) {
+                    Write-RelayLog 'Health check: restarting studio-agent.ps1...' 'WARN'
+                    Invoke-InUserSession -TaskName 'RelayStudioAgent' -Exe 'powershell.exe' -Arguments '-STA -NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\studio-agent.ps1"'
+                  }
+                }
+              } catch {
+                Write-RelayLog "Health check warning: $_" 'WARN'
+              }
+            }
+
+            Sleep-Poll -Seconds $pollSec
+          }
