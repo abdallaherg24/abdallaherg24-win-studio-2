@@ -1,664 +1,90 @@
-# =============================================================================
-#  .github/workflows/windows-relay.yml
-#  This repo: abdallaherg24/abdallaherg24-win-studio-2
-#  Peer repo: abdallaherg24/abdallaherg24-win-studio-1
-# =============================================================================
-name: windows-relay
+name: Lightweight Windows Browser
 
 on:
   workflow_dispatch:
     inputs:
-      setup_mode:
-        description: 'Force first-time setup mode (RDP login; no automatic Go LIVE)'
-        type: boolean
-        default: false
-      auto_golive:
-        description: 'Run mode: press Go LIVE automatically after warm-up'
-        type: boolean
-        default: true
-      handover_minute:
-        description: 'Minute (from job start) at which the peer is triggered. 335 = production; use ~25 to test.'
-        type: string
-        default: '335'
-  repository_dispatch:
-    types: [handover_to_next]
-
-permissions:
-  contents: read
-
-concurrency:
-  group: windows-relay
-  cancel-in-progress: false
+      duration_minutes:
+        description: "مدة بقاء الجلسة بالدقائق (الحد الأقصى 350)"
+        required: false
+        default: "180"
 
 jobs:
-  relay:
-    runs-on: windows-latest
-    timeout-minutes: 360
-    defaults:
-      run:
-        shell: pwsh
+  windows-desktop:
+    runs-on: windows-2022
+    timeout-minutes: 355
     env:
-      RELAY_NAME: abdallaherg24-win-studio-2
-      PEER_REPO: abdallaherg24/abdallaherg24-win-studio-1
-      VAULT_REPO: abdallaherg24/tt-session-vault
-      # --- secrets (auto-masked in logs)
-      GH_TOKEN: ${{ secrets.GH_PAT }}
       TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
       RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
-      SESSION_ENC_KEY: ${{ secrets.SESSION_ENC_KEY }}
-      STREAM_SOURCE_URL: ${{ secrets.STREAM_SOURCE_URL }}
-      LOOP_VIDEO_URL: ${{ secrets.LOOP_VIDEO_URL }}
-      # --- optional repo Variables
-      TS_TAG: ${{ vars.TS_TAG }}
-      TIKTOK_WINGET_ID: ${{ vars.TIKTOK_WINGET_ID }}
-      TIKTOK_INSTALLER_URL: ${{ vars.TIKTOK_INSTALLER_URL }}
-      TIKTOK_EXE: ${{ vars.TIKTOK_EXE }}
-      GOLIVE_HOTKEY: ${{ vars.GOLIVE_HOTKEY }}
-      GOLIVE_BUTTON_TEXT: ${{ vars.GOLIVE_BUTTON_TEXT }}
-      GOLIVE_CLICK_REL: ${{ vars.GOLIVE_CLICK_REL }}
-      # --- event data
-      EVENT_NAME: ${{ github.event_name }}
-      SETUP_INPUT: ${{ inputs.setup_mode }}
-      AUTO_GOLIVE: ${{ inputs.auto_golive }}
-      HANDOVER_MIN: ${{ inputs.handover_minute || '335' }}
-      HO_EPOCH: ${{ github.event.client_payload.epoch }}
-      HO_FROM_REPO: ${{ github.event.client_payload.from_repo }}
-      HO_FROM_RUN: ${{ github.event.client_payload.from_run_id }}
+      DURATION_MIN: ${{ github.event.inputs.duration_minutes || '180' }}
 
     steps:
-      # ------------------------------------------------------------------ 0. bootstrap
-      - name: 0. Bootstrap (masks, helper scripts, Desktop scripts)
+      - name: 1. Optimize Windows for fast browsing
+        shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          foreach ($v in @($env:RDP_PASSWORD, $env:SESSION_ENC_KEY, $env:STREAM_SOURCE_URL, $env:LOOP_VIDEO_URL, $env:GH_TOKEN, $env:TS_AUTHKEY)) {
-            if ($v) { Write-Output "::add-mask::$v" }
-          }
-          $missing = @()
-          if (-not $env:GH_TOKEN)          { $missing += 'GH_PAT' }
-          if (-not $env:TS_AUTHKEY)        { $missing += 'TS_AUTHKEY' }
-          if (-not $env:RDP_PASSWORD)      { $missing += 'RDP_PASSWORD' }
-          if (-not $env:SESSION_ENC_KEY)   { $missing += 'SESSION_ENC_KEY' }
-          if (-not $env:STREAM_SOURCE_URL) { $missing += 'STREAM_SOURCE_URL' }
-          if ($missing) { throw ('Missing repository secrets: ' + ($missing -join ', ')) }
-
-          $isHO = ($env:EVENT_NAME -eq 'repository_dispatch')
-          if ($isHO) {
-            if ($env:HO_EPOCH -notmatch '^\d+$' -or $env:HO_FROM_RUN -notmatch '^\d+$' -or $env:HO_FROM_REPO -ne $env:PEER_REPO) {
-              throw 'Rejected handover payload'
-            }
+          # إيقاف خدمات السيرفر الثقيلة غير المطلوبة للتصفح
+          $services = @('SysMain', 'DiagTrack', 'WSearch', 'Spooler', 'wuauserv')
+          foreach ($s in $services) {
+            Stop-Service $s -Force -ErrorAction SilentlyContinue
+            Set-Service $s -StartupType Disabled -ErrorAction SilentlyContinue
           }
 
-          New-Item -ItemType Directory -Force C:\relay, C:\Users\runneradmin\Desktop | Out-Null
-          foreach ($n in 'GH_TOKEN','SESSION_ENC_KEY','STREAM_SOURCE_URL','LOOP_VIDEO_URL','RELAY_NAME','PEER_REPO','VAULT_REPO','TIKTOK_EXE','GOLIVE_HOTKEY','GOLIVE_BUTTON_TEXT','GOLIVE_CLICK_REL') {
-            $val = [Environment]::GetEnvironmentVariable($n, 'Process')
-            if ($val) { [Environment]::SetEnvironmentVariable($n, $val, 'Machine') }
-          }
+          # منع فتح Server Manager تلقائيًا عند الدخول
+          New-Item -Path 'HKLM:\SOFTWARE\Microsoft\ServerManager' -Force | Out-Null
+          Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\ServerManager' -Name 'DoNotOpenServerManagerAtLogon' -Type DWord -Value 1
 
-          Set-Content -Path C:\relay\lib.ps1 -Encoding ASCII -Value @'
-          $ErrorActionPreference = 'Stop'
-          $ProgressPreference    = 'SilentlyContinue'
-          $RelayDir = 'C:\relay'
-          $UserHome = 'C:\Users\runneradmin'
-          $SevenZip = 'C:\Program Files\7-Zip\7z.exe'
-          $Pwsh     = 'C:\Program Files\PowerShell\7\pwsh.exe'
+          # ضبط التأثيرات البصرية على أعلى أداء (إلغاء الأنيميشن لتسريع RDP)
+          Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' -Name 'VisualFXSetting' -Type DWord -Value 2 -ErrorAction SilentlyContinue
 
-          foreach ($n in 'GH_TOKEN','SESSION_ENC_KEY','STREAM_SOURCE_URL','LOOP_VIDEO_URL','RELAY_NAME','PEER_REPO','VAULT_REPO','TIKTOK_EXE','GOLIVE_HOTKEY','GOLIVE_BUTTON_TEXT','GOLIVE_CLICK_REL') {
-            if (-not [Environment]::GetEnvironmentVariable($n, 'Process')) {
-              $mv = [Environment]::GetEnvironmentVariable($n, 'Machine')
-              if ($mv) { [Environment]::SetEnvironmentVariable($n, $mv, 'Process') }
-            }
-          }
-          $Vault = $env:VAULT_REPO
-
-          function Say([string]$m) { Write-Host ('[{0:HH:mm:ss}] {1}' -f (Get-Date), $m) }
-
-          function Ensure-Release([string]$tag) {
-            & gh api "repos/$Vault/releases/tags/$tag" --silent 2>$null
-            $rc = $LASTEXITCODE
-            $global:LASTEXITCODE = 0
-            if ($rc -eq 0) { return }
-            & gh api -X POST "repos/$Vault/releases" -f "tag_name=$tag" -f "name=$tag" -f 'body={}' -F prerelease=true --silent 2>$null
-            $rc = $LASTEXITCODE
-            $global:LASTEXITCODE = 0
-            if ($rc -ne 0) { throw 'Cannot create vault release (vault initialised? GH_PAT valid?)' }
-          }
-
-          function Test-SessionInVault {
-            $names = & gh api "repos/$Vault/releases/tags/session-state" --jq '.assets|map(.name)|join(",")' 2>$null
-            $rc = $LASTEXITCODE
-            $global:LASTEXITCODE = 0
-            if ($rc -ne 0 -or -not $names) { return $false }
-            return (("$names" -split ',') -contains 'tiktok-session.7z')
-          }
-
-          function Restore-Session {
-            $tmp = Join-Path $RelayDir 'dl'
-            Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
-            New-Item -ItemType Directory -Force $tmp | Out-Null
-            & gh release download session-state -R $Vault -p tiktok-session.7z -D $tmp --clobber 2>$null | Out-Null
-            $rc = $LASTEXITCODE
-            $global:LASTEXITCODE = 0
-            if ($rc -ne 0) { throw 'Session download failed' }
-            Stop-TikTok
-            & $SevenZip x (Join-Path $tmp 'tiktok-session.7z') "-o$UserHome" "-p$($env:SESSION_ENC_KEY)" -y -bso0 -bsp0 | Out-Null
-            $rc = $LASTEXITCODE
-            $global:LASTEXITCODE = 0
-            if ($rc -ne 0) { throw 'Session extract failed (wrong SESSION_ENC_KEY or corrupt archive)' }
-            Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
-          }
-
-          function Backup-Session {
-            $rel = @('AppData\Roaming\TikTok LIVE Studio',
-                     'AppData\Local\TikTok LIVE Studio',
-                     'AppData\Roaming\Microsoft\Protect',
-                     'AppData\Roaming\Microsoft\Credentials',
-                     'AppData\Local\Microsoft\Credentials')
-            $present = @($rel | Where-Object { Test-Path (Join-Path $UserHome $_) })
-            if (-not $present.Count) { throw 'No session folders found' }
-            $out = Join-Path $RelayDir 'tiktok-session.7z'
-            Remove-Item $out -Force -ErrorAction SilentlyContinue
-            Push-Location $UserHome
-            try {
-              $a = @('a','-t7z','-mx=3','-mhe=on',"-p$($env:SESSION_ENC_KEY)",'-ssw','-bso0','-bsp0',
-                     '-xr!Cache','-xr!Code Cache','-xr!GPUCache','-xr!Crashpad',$out) + $present
-              & $SevenZip @a | Out-Null
-              $rc = $LASTEXITCODE
-              $global:LASTEXITCODE = 0
-            } finally { Pop-Location }
-            if ($rc -gt 1) { throw 'Archive creation failed' }
-            & $SevenZip t $out "-p$($env:SESSION_ENC_KEY)" -bso0 -bsp0 | Out-Null
-            $rc = $LASTEXITCODE
-            $global:LASTEXITCODE = 0
-            if ($rc -ne 0) { throw 'Archive verification failed - vault left untouched' }
-            Ensure-Release 'session-state'
-            & gh release upload session-state $out -R $Vault --clobber 2>$null | Out-Null
-            $rc = $LASTEXITCODE
-            $global:LASTEXITCODE = 0
-            if ($rc -ne 0) { throw 'Upload to vault failed' }
-            Remove-Item $out -Force -ErrorAction SilentlyContinue
-          }
-
-          function Get-State {
-            $b = & gh api "repos/$Vault/releases/tags/handover-state" --jq .body 2>$null
-            $rc = $LASTEXITCODE
-            $global:LASTEXITCODE = 0
-            if ($rc -ne 0 -or -not $b) { return $null }
-            try { return (($b -join "`n") | ConvertFrom-Json) } catch { return $null }
-          }
-
-          function Set-State([string]$epoch, [string]$phase) {
-            Ensure-Release 'handover-state'
-            $id = & gh api "repos/$Vault/releases/tags/handover-state" --jq .id 2>$null
-            $global:LASTEXITCODE = 0
-            $body = @{ epoch = $epoch; phase = $phase; by = $env:RELAY_NAME; ts = (Get-Date).ToUniversalTime().ToString('o') } | ConvertTo-Json -Compress
-            & gh api -X PATCH "repos/$Vault/releases/$id" -f "body=$body" --silent 2>$null | Out-Null
-            $rc = $LASTEXITCODE
-            $global:LASTEXITCODE = 0
-            if ($rc -ne 0) { throw 'Cannot write handover state' }
-          }
-
-          function Get-TikTokProcs {
-            Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match 'TikTok' -or $_.ProcessName -match 'LIVE.?Studio' }
-          }
-
-          function Stop-TikTok([int]$GraceSec = 20) {
-            $p = @(Get-TikTokProcs)
-            if (-not $p.Count) { return }
-            foreach ($x in $p) { try { [void]$x.CloseMainWindow() } catch {} }
-            $end = (Get-Date).AddSeconds($GraceSec)
-            while ((Get-Date) -lt $end -and @(Get-TikTokProcs).Count -gt 0) { Start-Sleep 1 }
-            Get-TikTokProcs | Stop-Process -Force -ErrorAction SilentlyContinue
-            Start-Sleep 2
-          }
-
-          function Find-TikTokExe {
-            if ($env:TIKTOK_EXE -and (Test-Path $env:TIKTOK_EXE)) { return $env:TIKTOK_EXE }
-            $cache = Join-Path $RelayDir 'tiktok-exe.txt'
-            if (Test-Path $cache) { $c = (Get-Content $cache -Raw).Trim(); if ($c -and (Test-Path $c)) { return $c } }
-            $roots = @("$UserHome\AppData\Local\Programs", "$UserHome\AppData\Local", 'C:\Program Files', 'C:\Program Files (x86)')
-            foreach ($r in $roots) {
-              if (-not (Test-Path $r)) { continue }
-              $hit = Get-ChildItem $r -Directory -Filter '*TikTok*' -ErrorAction SilentlyContinue | ForEach-Object {
-                Get-ChildItem $_.FullName -Recurse -Depth 3 -Filter '*.exe' -ErrorAction SilentlyContinue |
-                  Where-Object { $_.Name -match 'LIVE' -and $_.Name -notmatch 'unins|crash|helper|update' }
-              } | Select-Object -First 1
-              if ($hit) { Set-Content $cache $hit.FullName; return $hit.FullName }
-            }
-            return $null
-          }
-
-          function Start-App {
-            $exe = Find-TikTokExe
-            if (-not $exe) { throw 'TikTok LIVE Studio executable not found' }
-            Start-Process $exe
-          }
-
-          function Start-Source {
-            $b = @('C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',
-                   'C:\Program Files\Microsoft\Edge\Application\msedge.exe',
-                   'C:\Program Files\Google\Chrome\Application\chrome.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
-            if (-not $b) { throw 'No Edge/Chrome found' }
-            $a = @(('--app="{0}"' -f $env:STREAM_SOURCE_URL), '--window-size=1080,1920', '--window-position=0,0',
-                   '--autoplay-policy=no-user-gesture-required', '--disable-infobars',
-                   ('--user-data-dir={0}\browser-profile' -f $RelayDir), '--no-first-run', '--no-default-browser-check')
-            Start-Process $b -ArgumentList $a
-          }
-
-          function Set-CableDefault {
-            Start-Service audiosrv -ErrorAction SilentlyContinue
-            Import-Module AudioDeviceCmdlets -ErrorAction Stop
-            $d = Get-AudioDevice -List | Where-Object { $_.Type -eq 'Playback' -and $_.Name -like 'CABLE Input*' } | Select-Object -First 1
-            if (-not $d) { return $false }
-            Set-AudioDevice -ID $d.ID | Out-Null
-            return $true
-          }
-
-          function Add-Win32 {
-            if (([System.Management.Automation.PSTypeName]'W').Type) { return }
-            Add-Type -TypeDefinition @"
-          using System;
-          using System.Runtime.InteropServices;
-          public class W {
-            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
-            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
-            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-            [DllImport("user32.dll")] public static extern void mouse_event(uint f, int dx, int dy, uint d, UIntPtr e);
-            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
-          }
-          "@
-          }
-
-          function Test-Warm {
-            $t = @(Get-TikTokProcs | Where-Object { $_.MainWindowHandle -ne 0 }).Count
-            $e = @(Get-Process msedge, chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }).Count
-            return ($t -gt 0 -and $e -gt 0)
-          }
-
-          function Invoke-GoLive {
-            Add-Win32
-            Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
-            $p = Get-TikTokProcs | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-            if (-not $p) { return $false }
-            [void][W]::ShowWindow($p.MainWindowHandle, 9)
-            [void][W]::SetForegroundWindow($p.MainWindowHandle)
-            Start-Sleep 1
-            if ($env:GOLIVE_HOTKEY) { [System.Windows.Forms.SendKeys]::SendWait($env:GOLIVE_HOTKEY); return $true }
-            $txt = 'Go LIVE'; if ($env:GOLIVE_BUTTON_TEXT) { $txt = $env:GOLIVE_BUTTON_TEXT }
-            $root = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
-            $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $txt)
-            $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-            if ($el) { try { $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); return $true } catch {} }
-            if ($env:GOLIVE_CLICK_REL) {
-              $q = $env:GOLIVE_CLICK_REL.Split(',')
-              $rx = [double]::Parse($q[0], [Globalization.CultureInfo]::InvariantCulture)
-              $ry = [double]::Parse($q[1], [Globalization.CultureInfo]::InvariantCulture)
-              $r = New-Object 'W+RECT'
-              [void][W]::GetWindowRect($p.MainWindowHandle, [ref]$r)
-              [void][W]::SetCursorPos([int]($r.L + ($r.R - $r.L) * $rx), [int]($r.T + ($r.B - $r.T) * $ry))
-              Start-Sleep -Milliseconds 300
-              [W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80; [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
-              return $true
-            }
-            return $false
-          }
-
-          function Invoke-Act([string]$Action, [int]$TimeoutSec = 120) {
-            $done = Join-Path $RelayDir "act-$Action.done"
-            Remove-Item $done -Force -ErrorAction SilentlyContinue
-            $arg  = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$RelayDir\act.ps1`" -Action $Action"
-            $task = New-ScheduledTaskAction -Execute $Pwsh -Argument $arg
-            $pri  = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\runneradmin" -LogonType Interactive -RunLevel Highest
-            Register-ScheduledTask -TaskName "relay-$Action" -Action $task -Principal $pri -Force | Out-Null
-            Start-ScheduledTask -TaskName "relay-$Action"
-            $end = (Get-Date).AddSeconds($TimeoutSec)
-            while ((Get-Date) -lt $end) {
-              if (Test-Path $done) { return (Get-Content $done -Raw).Trim() }
-              Start-Sleep 2
-            }
-            Say "No interactive session answered '$Action'; running in the step session"
-            & $Pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RelayDir 'act.ps1') -Action $Action | Out-Null
-            $global:LASTEXITCODE = 0
-            if (Test-Path $done) { return (Get-Content $done -Raw).Trim() }
-            return 'timeout'
-          }
-          '@
-          Set-Content -Path C:\relay\act.ps1 -Encoding ASCII -Value @'
-          param([Parameter(Mandatory = $true)][string]$Action)
-          . C:\relay\lib.ps1
-          $done = Join-Path $RelayDir "act-$Action.done"
-          Remove-Item $done -Force -ErrorAction SilentlyContinue
-          $res = 'ok'
-          try {
-            switch ($Action) {
-              'launch'        { [void](Set-CableDefault); Start-Source; Start-Sleep 8; Start-App }
-              'launch-source' { Start-Source }
-              'launch-app'    { [void](Set-CableDefault); Start-App }
-              'golive'        { if (-not (Invoke-GoLive)) { $res = 'fail' } }
-              'stop'          { Stop-TikTok -GraceSec 25 }
-              'warmcheck'     { if (-not (Test-Warm)) { $res = 'fail' } }
-              default         { $res = 'unknown' }
-            }
-          } catch { $res = 'error' }
-          Set-Content -Path $done -Value $res
-          '@
-          Set-Content -Path C:\Users\runneradmin\Desktop\Save-Session.ps1 -Encoding ASCII -Value @'
-          if ($PSVersionTable.PSVersion.Major -lt 7) {
-            & 'C:\Program Files\PowerShell\7\pwsh.exe' -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath
-            exit $LASTEXITCODE
-          }
-          . C:\relay\lib.ps1
-          try {
-            Write-Host '1/4 Closing TikTok LIVE Studio (flushes SQLite/LevelDB)...'
-            Stop-TikTok -GraceSec 25
-            Start-Sleep 3
-            Write-Host '2/4 Archiving + AES-256 encrypting session (header encryption on)...'
-            Write-Host '3/4 Verifying and uploading to the private vault...'
-            Backup-Session
-            New-Item -ItemType File -Force C:\relay\session-saved.flag | Out-Null
-            Write-Host 'Session saved to the vault.' -ForegroundColor Green
-          } catch {
-            Write-Host ('FAILED: ' + $_.Exception.Message) -ForegroundColor Red
-          } finally {
-            Write-Host '4/4 Relaunching TikTok LIVE Studio...'
-            try { Start-App } catch { Write-Host 'Could not relaunch the app.' -ForegroundColor Yellow }
-          }
-          Read-Host 'Press Enter to close'
-          '@
-          Set-Content -Path C:\Users\runneradmin\Desktop\Launch-Apps.ps1 -Encoding ASCII -Value @'
-          if ($PSVersionTable.PSVersion.Major -lt 7) {
-            & 'C:\Program Files\PowerShell\7\pwsh.exe' -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath
-            exit $LASTEXITCODE
-          }
-          . C:\relay\lib.ps1
-          [void](Set-CableDefault)
-          Start-Source
-          Start-Sleep 6
-          Start-App
-          '@
-          Set-Content -Path C:\Users\runneradmin\Desktop\Calibrate-GoLive.ps1 -Encoding ASCII -Value @'
-          if ($PSVersionTable.PSVersion.Major -lt 7) {
-            & 'C:\Program Files\PowerShell\7\pwsh.exe' -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath
-            exit $LASTEXITCODE
-          }
-          . C:\relay\lib.ps1
-          Add-Win32
-          Add-Type -AssemblyName System.Windows.Forms
-          $p = Get-TikTokProcs | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-          if (-not $p) { Read-Host 'TikTok LIVE Studio window not found (press Enter)'; exit 1 }
-          Write-Host 'Put the mouse over the Go LIVE button and leave it there. Capturing in 8 seconds...'
-          Start-Sleep 8
-          $pos = [System.Windows.Forms.Cursor]::Position
-          $r = New-Object 'W+RECT'
-          [void][W]::GetWindowRect($p.MainWindowHandle, [ref]$r)
-          $rx = ($pos.X - $r.L) / ($r.R - $r.L)
-          $ry = ($pos.Y - $r.T) / ($r.B - $r.T)
-          $inv = [Globalization.CultureInfo]::InvariantCulture
-          Write-Host ('GOLIVE_CLICK_REL = ' + $rx.ToString('F4', $inv) + ',' + $ry.ToString('F4', $inv)) -ForegroundColor Green
-          Write-Host 'Keep the window in the same state (maximised / not) as it will be at run time.'
-          Read-Host 'Press Enter to close'
-          '@
-
-          Add-Content -Path $env:GITHUB_ENV -Encoding utf8 -Value ('JOB_START=' + [DateTimeOffset]::UtcNow.ToString('o'))
-          Add-Content -Path $env:GITHUB_ENV -Encoding utf8 -Value ('IS_HANDOVER=' + $isHO.ToString().ToLower())
-
-      - name: 0b. Decide mode (run vs first-time setup)
+      - name: 2. Install Tailscale & Lightweight Browser
+        shell: pwsh
         run: |
-          . C:\relay\lib.ps1
-          $mode = 'run'
-          if ($env:SETUP_INPUT -eq 'true') { $mode = 'setup'; Say 'Setup mode requested.' }
-          elseif (-not (Test-SessionInVault)) { $mode = 'setup'; Say 'No saved session in the vault -> first-time setup mode.' }
-          Add-Content -Path $env:GITHUB_ENV -Encoding utf8 -Value "MODE=$mode"
-          Say "Mode: $mode"
-          exit 0
+          # تثبيت Tailscale مباشرة
+          $tsMsi = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile $tsMsi -UseBasicParsing
+          Start-Process msiexec.exe -ArgumentList "/i `"$tsMsi`" /qn /norestart" -Wait
+          Start-Service Tailscale -ErrorAction SilentlyContinue
 
-      # ------------------------------------------------------------------ 1. RDP + firewall
-      - name: 1. Enable RDP, set password, lock RDP to the Tailscale range
-        run: |
-          . C:\relay\lib.ps1
-          $ErrorActionPreference = 'Stop'
-          $u = [ADSI]'WinNT://./runneradmin,user'
-          $u.SetPassword($env:RDP_PASSWORD)
-          $u.SetInfo()
-          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
-          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name UserAuthentication -Value 1
-          Get-NetFirewallRule | Where-Object { $_.DisplayGroup -match 'Remote Desktop' -or $_.DisplayName -match 'Remote Desktop' } | Disable-NetFirewallRule
-          foreach ($proto in 'TCP','UDP') {
-            New-NetFirewallRule -DisplayName "RDP $proto (Tailscale only)" -Direction Inbound -Protocol $proto -LocalPort 3389 `
-              -RemoteAddress '100.64.0.0/10' -Action Allow -Profile Any | Out-Null
+          # تثبيت متصفح Brave وإنشاء اختصار بدون GPU لتجنب التقطيع
+          choco install brave -y --no-progress --ignore-checksums
+          $braveExe = 'C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe'
+          if (Test-Path $braveExe) {
+            $ws = New-Object -ComObject WScript.Shell
+            $sc = $ws.CreateShortcut("$env:USERPROFILE\Desktop\Brave Fast.lnk")
+            $sc.TargetPath = $braveExe
+            $sc.Arguments = '--disable-gpu --no-first-run'
+            $sc.Save()
           }
-          Set-Service TermService -StartupType Automatic
-          Start-Service TermService
-          Say 'RDP enabled; reachable from 100.64.0.0/10 only.'
 
-      # ------------------------------------------------------------------ 2. Tailscale
-      - name: 2. Tailscale (install, join, mask identifiers)
+      - name: 3. Start Tailscale & Lock RDP to Tailscale Subnet
+        shell: pwsh
         run: |
-          . C:\relay\lib.ps1
-          $ErrorActionPreference = 'Stop'
-          $msi = Join-Path $env:RUNNER_TEMP 'tailscale.msi'
-          Invoke-WebRequest 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile $msi -UseBasicParsing
-          Start-Process msiexec.exe -ArgumentList '/i', $msi, '/quiet', '/norestart' -Wait
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY) -or [string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "يرجى إضافة TS_AUTHKEY و RDP_PASSWORD في Secrets المستودع أولاً."
+          }
+
+          # ضبط كلمة مرور المستخدم runneradmin وتفعيل RDP
+          $pwd = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          Set-LocalUser -Name 'runneradmin' -Password $pwd
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0
+
+          # السماح باتصال RDP عبر شبكة Tailscale فقط
+          Get-NetFirewallRule -DisplayGroup 'Remote Desktop' | Disable-NetFirewallRule -ErrorAction SilentlyContinue
+          New-NetFirewallRule -DisplayName 'Tailscale-RDP-Only' -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress '100.64.0.0/10' -Action Allow | Out-Null
+
+          # تشغيل Tailscale وطباعة عنوان الاتصال
           $ts = 'C:\Program Files\Tailscale\tailscale.exe'
-          Write-Output "::add-mask::$($env:RELAY_NAME)"
-          $tsArgs = @('up', "--auth-key=$($env:TS_AUTHKEY)", "--hostname=$($env:RELAY_NAME)", '--unattended', '--accept-dns=false', '--reset')
-          if ($env:TS_TAG) { $tsArgs += "--advertise-tags=$($env:TS_TAG)" }
-          & $ts @tsArgs *> $null
-          $global:LASTEXITCODE = 0
-          $ok = $false
-          for ($i = 0; $i -lt 30; $i++) {
-            $st = & $ts status --json 2>$null | ConvertFrom-Json
-            $global:LASTEXITCODE = 0
-            if ($st.BackendState -eq 'Running') { $ok = $true; break }
-            Start-Sleep 2
-          }
-          if (-not $ok) { throw 'Tailscale did not reach Running state' }
-          $ip4 = ((& $ts ip -4) | Select-Object -First 1).Trim()
-          $ip6 = ((& $ts ip -6) | Select-Object -First 1).Trim()
-          $global:LASTEXITCODE = 0
-          $dns = ([string]$st.Self.DNSName).TrimEnd('.')
-          foreach ($m in @($ip4, $ip6, $dns, [string]$st.Self.HostName, [string]$st.MagicDNSSuffix)) {
-            if ($m) { Write-Output "::add-mask::$m" }
-          }
-          Set-Content -Path C:\Users\runneradmin\Desktop\tailscale-ip.txt -Value "IPv4: $ip4`r`nIPv6: $ip6`r`nName: $dns"
-          Say 'Tailscale is up (address is in the Tailscale Admin Console and on the RDP Desktop only).'
+          & $ts up --authkey="$env:TS_AUTHKEY" --hostname="gh-win-browse" --accept-dns=false
+          Start-Sleep 5
+          $ip = (& $ts ip -4).Trim()
+          Write-Host "==========================================" -ForegroundColor Green
+          Write-Host "RDP IP       : $ip" -ForegroundColor Cyan
+          Write-Host "Username     : runneradmin" -ForegroundColor Cyan
+          Write-Host "==========================================" -ForegroundColor Green
 
-      # ------------------------------------------------------------------ 3. audio + browser
-      - name: 3. Virtual audio (VB-CABLE) and browser readiness
+      - name: 4. Keep Session Alive
+        shell: pwsh
         run: |
-          . C:\relay\lib.ps1
-          Set-Service audiosrv -StartupType Automatic
-          Start-Service AudioEndpointBuilder -ErrorAction SilentlyContinue
-          Start-Service audiosrv -ErrorAction SilentlyContinue
-          $j = Start-Job -ScriptBlock { choco install vb-cable -y --no-progress *> $null }
-          if (-not (Wait-Job $j -Timeout 420)) { Stop-Job $j; Say 'vb-cable install timed out' }
-          Remove-Job $j -Force -ErrorAction SilentlyContinue
-          Restart-Service audiosrv -Force -ErrorAction SilentlyContinue
-          Set-PSRepository PSGallery -InstallationPolicy Trusted
-          Install-Module AudioDeviceCmdlets -Scope AllUsers -Force -AllowClobber
-          Import-Module AudioDeviceCmdlets
-          $cable = [bool](Get-AudioDevice -List | Where-Object { $_.Name -like 'CABLE*' })
-          Say "VB-CABLE present: $cable"
-          $browser = [bool](@('C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe','C:\Program Files\Google\Chrome\Application\chrome.exe') | Where-Object { Test-Path $_ })
-          Say "Edge/Chrome present: $browser"
-          if (-not $cable) { Say 'NOTE: VB-CABLE not active; use Application/Window Audio Capture in TikTok LIVE Studio.' }
-
-      # ------------------------------------------------------------------ 4. install TikTok LIVE Studio
-      - name: 4. Install TikTok LIVE Studio (winget, then direct installer)
-        run: |
-          . C:\relay\lib.ps1
-          if (Find-TikTokExe) { Say 'TikTok LIVE Studio already present'; exit 0 }
-          if ($env:TIKTOK_WINGET_ID -and (Get-Command winget -ErrorAction SilentlyContinue)) {
-            Say 'Trying winget...'
-            $j = Start-Job -ArgumentList $env:TIKTOK_WINGET_ID -ScriptBlock {
-              param($id) winget install --id $id -e --silent --accept-package-agreements --accept-source-agreements *> $null
-            }
-            if (-not (Wait-Job $j -Timeout 300)) { Stop-Job $j; Say 'winget stalled' }
-            Remove-Job $j -Force -ErrorAction SilentlyContinue
-          }
-          if (-not (Find-TikTokExe) -and $env:TIKTOK_INSTALLER_URL) {
-            Say 'Trying direct installer...'
-            $f = Join-Path $env:RUNNER_TEMP 'tiktok-live-studio-setup.exe'
-            Invoke-WebRequest $env:TIKTOK_INSTALLER_URL -OutFile $f -UseBasicParsing
-            foreach ($sw in '/S', '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART') {
-              if (Find-TikTokExe) { break }
-              $p = Start-Process $f -ArgumentList $sw -PassThru
-              if (-not $p.WaitForExit(300000)) { $p.Kill() }
-              Start-Sleep 5
-            }
-          }
-          if (Find-TikTokExe) { Say 'TikTok LIVE Studio installed' }
-          elseif ($env:MODE -eq 'setup') { Say 'WARNING: silent install failed - install it manually over RDP, then run Save-Session.ps1.' }
-          else { throw 'TikTok LIVE Studio is not installed (set repo variable TIKTOK_WINGET_ID or TIKTOK_INSTALLER_URL)' }
-
-      # ------------------------------------------------------------------ 5. restore session BEFORE the app starts
-      - name: 5. Decrypt and restore saved session
-        run: |
-          . C:\relay\lib.ps1
-          if (-not (Test-SessionInVault)) { Say 'No saved session yet (first run).'; exit 0 }
-          Restore-Session
-          Say 'Session restored (TikTok LIVE Studio, DPAPI material).'
-
-      # ------------------------------------------------------------------ 5b. download loop video
-      - name: 5b. Download loop video
-        run: |
-          . C:\relay\lib.ps1
-          if (-not $env:LOOP_VIDEO_URL) { Say 'No LOOP_VIDEO_URL set - skipping video download.'; exit 0 }
-          $vid = Join-Path $RelayDir 'loop.mp4'
-          & curl.exe -sSL -f --retry 3 --retry-delay 5 -o $vid "$($env:LOOP_VIDEO_URL)"
-          $rc = $LASTEXITCODE
-          $global:LASTEXITCODE = 0
-          if ($rc -ne 0 -or -not (Test-Path $vid) -or (Get-Item $vid).Length -lt 10240) {
-            throw 'Loop video download failed (check LOOP_VIDEO_URL direct link)'
-          }
-          Say 'Loop video ready.'
-
-      # ------------------------------------------------------------------ 6. launch source + app
-      - name: 6. Launch stream source and TikTok LIVE Studio
-        run: |
-          . C:\relay\lib.ps1
-          $r = Invoke-Act 'launch' 120
-          Say "Launch result: $r"
-          Start-Sleep 20
-          Say ('Source windows: ' + @(Get-Process msedge, chrome -ErrorAction SilentlyContinue).Count + ' procs, TikTok procs: ' + @(Get-TikTokProcs).Count)
-          if ($env:MODE -eq 'setup') {
-            Say 'SETUP MODE: connect via Tailscale + RDP (user runneradmin), log in, build the scene, run Desktop\Save-Session.ps1.'
-          }
-
-      # ------------------------------------------------------------------ 7. warm-up, then (handover | auto) Go LIVE
-      - name: 7. Warm-up check and Go LIVE (incoming side of the handover)
-        run: |
-          . C:\relay\lib.ps1
-          if ($env:MODE -eq 'setup') { Say 'Setup mode: not going live automatically.'; exit 0 }
-          $ok = 0
-          for ($i = 0; $i -lt 24 -and $ok -lt 2; $i++) {
-            Start-Sleep 10
-            if ((Invoke-Act 'warmcheck' 60) -eq 'ok') { $ok++ } else { $ok = 0 }
-          }
-          if ($ok -lt 2) { throw 'Warm-up failed: TikTok LIVE Studio and/or the source window never became ready' }
-
-          if ($env:IS_HANDOVER -eq 'true') {
-            Set-State $env:HO_EPOCH 'ready'
-            Say 'READY - waiting for the outgoing runner to release the broadcast.'
-            $deadline = (Get-Date).AddMinutes(27)
-            while ((Get-Date) -lt $deadline) {
-              $s = Get-State
-              if ($s -and "$($s.epoch)" -eq $env:HO_EPOCH -and $s.phase -eq 'released') { Say 'Outgoing runner released.'; break }
-              $rs = & gh api "repos/$($env:HO_FROM_REPO)/actions/runs/$($env:HO_FROM_RUN)" --jq .status 2>$null
-              $rc = $LASTEXITCODE
-              $global:LASTEXITCODE = 0
-              if ($rc -eq 0 -and "$rs" -eq 'completed') { Say 'Outgoing run already finished.'; break }
-              Start-Sleep 5
-            }
-            $r = Invoke-Act 'golive' 90
-            Say "Go LIVE action: $r"
-            Set-State $env:HO_EPOCH 'live'
-          }
-          elseif ($env:AUTO_GOLIVE -ne 'false') {
-            $r = Invoke-Act 'golive' 90
-            Say "Go LIVE action: $r"
-          }
-
-      # ------------------------------------------------------------------ 8. keep alive, snapshot, hand over
-      - name: 8. Keep alive, snapshot sessions, warm handover (outgoing side)
-        run: |
-          . C:\relay\lib.ps1
-          $start = [DateTimeOffset]::Parse($env:JOB_START)
-          $hoMin = [double]$env:HANDOVER_MIN
-          function Elapsed { ([DateTimeOffset]::UtcNow - $start).TotalMinutes }
-          function Armed   { ($env:MODE -eq 'run') -or (Test-Path C:\relay\session-saved.flag) }
-          $snap = @{}
-          $lastFix = [DateTime]::MinValue
-
-          while ($true) {
-            $m = Elapsed
-            if ($env:MODE -eq 'run' -and ((Get-Date) - $lastFix).TotalMinutes -ge 3) {
-              if (-not @(Get-Process msedge, chrome -ErrorAction SilentlyContinue).Count) {
-                Say 'Source window missing - relaunching'; [void](Invoke-Act 'launch-source' 30); $lastFix = Get-Date
-              } elseif (-not @(Get-TikTokProcs).Count) {
-                Say 'TikTok LIVE Studio missing - relaunching'
-                [void](Invoke-Act 'launch-app' 60); Start-Sleep 60
-                if ($env:AUTO_GOLIVE -ne 'false') { [void](Invoke-Act 'golive' 90) }
-                $lastFix = Get-Date
-              }
-            }
-            foreach ($t in 120, 240, ($hoMin - 5)) {
-              if ($m -ge $t -and $m -lt ($hoMin + 5) -and -not $snap.ContainsKey("$t") -and (Armed)) {
-                $snap["$t"] = $true
-                try { Backup-Session; Say 'Session snapshot synced to the vault.' } catch { Say ('Snapshot skipped: ' + $_.Exception.Message) }
-              }
-            }
-            if ($m -ge $hoMin) { break }
-            Start-Sleep 30
-          }
-
-          if (-not (Armed)) { Say 'No session was saved in setup mode - nothing to hand over. Exiting.'; exit 0 }
-
-          $epoch = $env:GITHUB_RUN_ID
-          Set-State $epoch 'dispatched'
-          $sent = $false
-          for ($i = 0; $i -lt 3 -and -not $sent; $i++) {
-            & gh api -X POST "repos/$($env:PEER_REPO)/dispatches" -f event_type=handover_to_next `
-              -f "client_payload[epoch]=$epoch" -f "client_payload[from_repo]=$($env:GITHUB_REPOSITORY)" `
-              -f "client_payload[from_run_id]=$($env:GITHUB_RUN_ID)" --silent 2>$null | Out-Null
-            $rc = $LASTEXITCODE
-            $global:LASTEXITCODE = 0
-            if ($rc -eq 0) { $sent = $true } else { Start-Sleep 10 }
-          }
-          if (-not $sent) {
-            Say 'Dispatch to the peer FAILED (GH_PAT permissions?). Staying live until the runner limit.'
-            while ($true) { Start-Sleep 60 }
-          }
-          Say 'Peer triggered; still broadcasting while it warms up.'
-
-          $ready = $false
-          while ((Elapsed) -lt 359) {
-            $s = Get-State
-            if ($s -and "$($s.epoch)" -eq "$epoch" -and $s.phase -eq 'ready') { $ready = $true; break }
-            Start-Sleep 5
-          }
-          if (-not $ready) {
-            Say 'Peer never signalled READY - staying live until the runner limit.'
-            while ($true) { Start-Sleep 60 }
-          }
-
-          Say 'Peer is READY - closing local TikTok LIVE Studio now.'
-          [void](Invoke-Act 'stop' 60)
-          Get-TikTokProcs | Stop-Process -Force -ErrorAction SilentlyContinue
-          Set-State $epoch 'released'
-          $grace = (Get-Date).AddMinutes(3)
-          while ((Get-Date) -lt $grace) {
-            $s = Get-State
-            if ($s -and "$($s.epoch)" -eq "$epoch" -and $s.phase -eq 'live') { Say 'Peer confirmed LIVE. Handover complete.'; break }
-            Start-Sleep 5
-          }
-
-      # ------------------------------------------------------------------ 9. cleanup
-      - name: 9. Cleanup
-        if: always()
-        run: |
-          if (Test-Path 'C:\Program Files\Tailscale\tailscale.exe') {
-            & 'C:\Program Files\Tailscale\tailscale.exe' logout *> $null
-          }
-          Remove-Item C:\relay\*.7z, C:\relay\dl -Recurse -Force -ErrorAction SilentlyContinue
-          exit 0
+          $mins = [int]$env:DURATION_MIN
+          if ($mins -gt 350) { $mins = 350 }
+          Write-Host "الجلسة نشطة لمدة $mins دقيقة. يمكنك إيقاف الـ Workflow يدويًا من GitHub عند الانتهاء."
+          Start-Sleep -Seconds ($mins * 60)
