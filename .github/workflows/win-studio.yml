@@ -2012,8 +2012,12 @@ jobs:
           $ErrorActionPreference = $prevEap2
           if ($chocoRc -ne 0 -and -not (Test-Path -LiteralPath 'C:\Program Files\Tailscale\tailscale.exe')) {
             $msiPath = 'C:\Persist\control\tailscale-setup.msi'
-            Invoke-WebRequest -Uri 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile $msiPath -UseBasicParsing
-            $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $msiPath, '/qn', '/norestart') -Wait -PassThru
+            Invoke-WebRequest -Uri 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile $msiPath -UseBasicParsing -TimeoutSec 45
+            $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $msiPath, '/qn', '/norestart') -PassThru
+            if (-not $p.WaitForExit(60000)) {
+              try { $p.Kill() } catch {}
+              throw 'Tailscale MSI install timed out after 60s'
+            }
             Remove-Item -LiteralPath $msiPath -Force -ErrorAction SilentlyContinue
             if ($p.ExitCode -ne 0) {
               throw "Tailscale MSI install failed with code $($p.ExitCode)"
@@ -2294,7 +2298,7 @@ jobs:
           $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
           $env:PATH = "$machinePath;$userPath"
 
-          Write-RelayLog 'Writing vdd_settings.xml and installing Virtual-Display-Driver...'
+          Write-RelayLog 'Writing vdd_settings.xml and installing Virtual-Display-Driver (bounded 45s timeout)...'
           $vddXml = @(
             '<?xml version="1.0" encoding="utf-8"?>',
             '<vdd_settings>',
@@ -2338,11 +2342,17 @@ jobs:
             $vddRelease = Invoke-RestMethod -Uri 'https://api.github.com/repos/VirtualDrivers/Virtual-Display-Driver/releases/latest' -Headers @{ 'User-Agent' = 'win-studio-relay' } -TimeoutSec 15
             $vddAsset = $vddRelease.assets | Where-Object { $_.name -match '\.(zip|exe)$' -and $_.name -notmatch 'arm64|x86' } | Select-Object -First 1
             if ($vddAsset) {
+              Write-RelayLog "Downloading VDD asset: $($vddAsset.name)..."
               $vddFile = Join-Path 'C:\Persist\control' $vddAsset.name
-              Invoke-WebRequest -Uri $vddAsset.browser_download_url -OutFile $vddFile -UseBasicParsing
+              Invoke-WebRequest -Uri $vddAsset.browser_download_url -OutFile $vddFile -UseBasicParsing -TimeoutSec 30
               if ($vddFile -like '*.exe') {
-                $pVdd = Start-Process -FilePath $vddFile -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
-                Write-RelayLog "Virtual-Display-Driver setup exited with code $($pVdd.ExitCode)"
+                $pVdd = Start-Process -FilePath $vddFile -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/S') -PassThru -WindowStyle Hidden
+                if ($pVdd.WaitForExit(45000)) {
+                  Write-RelayLog "Virtual-Display-Driver setup exited with code $($pVdd.ExitCode)"
+                } else {
+                  try { $pVdd.Kill() } catch {}
+                  Write-RelayLog 'Virtual-Display-Driver setup timed out after 45s and was terminated; continuing...' 'WARN'
+                }
               } else {
                 Expand-Archive -LiteralPath $vddFile -DestinationPath 'C:\Tools\VDD' -Force
                 Write-Utf8NoBom -Path 'C:\Tools\VDD\vdd_settings.xml' -Content $vddXml
@@ -2354,15 +2364,18 @@ jobs:
                 if ($infFile) {
                   $nefcon = Get-ChildItem -LiteralPath 'C:\Tools\VDD' -Filter 'nefcon*.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
                   $devcon = Get-ChildItem -LiteralPath 'C:\Tools\VDD' -Filter 'devcon*.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-                  $prevPnp = $ErrorActionPreference
-                  $ErrorActionPreference = 'Continue'
                   if ($nefcon) {
-                    & $nefcon.FullName --create-device-node --hardware-id 'Root\MttVDD' --class-name 'Display' --class-guid '4d36e968-e325-11ce-bfc1-08002be10318' 2>$null | Out-Null
+                    $pNef = Start-Process -FilePath $nefcon.FullName -ArgumentList @('--create-device-node', '--hardware-id', 'Root\MttVDD', '--class-name', 'Display', '--class-guid', '4d36e968-e325-11ce-bfc1-08002be10318') -PassThru -WindowStyle Hidden
+                    if (-not $pNef.WaitForExit(20000)) { try { $pNef.Kill() } catch {} }
                   } elseif ($devcon) {
-                    & $devcon.FullName install $infFile.FullName 'Root\MttVDD' 2>$null | Out-Null
+                    $pDev = Start-Process -FilePath $devcon.FullName -ArgumentList @('install', "`"$($infFile.FullName)`"", 'Root\MttVDD') -PassThru -WindowStyle Hidden
+                    if (-not $pDev.WaitForExit(20000)) { try { $pDev.Kill() } catch {} }
                   }
-                  & pnputil.exe /add-driver $infFile.FullName /install 2>$null | Out-Null
-                  $ErrorActionPreference = $prevPnp
+                  $pPnp = Start-Process -FilePath 'pnputil.exe' -ArgumentList @('/add-driver', "`"$($infFile.FullName)`"", '/install') -PassThru -WindowStyle Hidden
+                  if (-not $pPnp.WaitForExit(25000)) {
+                    try { $pPnp.Kill() } catch {}
+                    Write-RelayLog 'pnputil VDD driver install timed out after 25s; continuing...' 'WARN'
+                  }
                 }
               }
               Remove-Item -LiteralPath $vddFile -Force -ErrorAction SilentlyContinue
@@ -2716,9 +2729,14 @@ jobs:
             }
 
             if ((Test-Path -LiteralPath $localSetup) -and ((Get-Item -LiteralPath $localSetup).Length -gt 20MB)) {
-              Write-RelayLog 'Running TikTokLIVEStudioSetup.exe silently (/S)...'
-              $pTik = Start-Process -FilePath $localSetup -ArgumentList '/S' -Wait -PassThru
-              Write-RelayLog "TikTok LIVE Studio setup exited with code $($pTik.ExitCode)"
+              Write-RelayLog 'Running TikTokLIVEStudioSetup.exe silently (/S) with 180s timeout...'
+              $pTik = Start-Process -FilePath $localSetup -ArgumentList '/S' -PassThru
+              if ($pTik.WaitForExit(180000)) {
+                Write-RelayLog "TikTok LIVE Studio setup exited with code $($pTik.ExitCode)"
+              } else {
+                try { $pTik.Kill() } catch {}
+                Write-RelayLog 'TikTok LIVE Studio setup timed out after 180s; terminated.' 'WARN'
+              }
               Remove-Item -LiteralPath $localSetup -Force -ErrorAction SilentlyContinue
             }
             $studioExe = Find-TikTokStudioExe
