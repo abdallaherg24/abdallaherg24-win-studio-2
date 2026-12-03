@@ -269,14 +269,27 @@ jobs:
           }
 
           function Get-RcloneConfPath {
-              $appData = [Environment]::GetFolderPath('ApplicationData')
-              if (-not $appData) { $appData = 'C:\Users\runneradmin\AppData\Roaming' }
-              return (Join-Path $appData 'rclone\rclone.conf')
+              return 'C:\Persist\config\rclone.conf'
           }
 
           function Get-RcloneRemote {
-              $rclone = Get-RclonePath
               $conf = Get-RcloneConfPath
+              if (Test-Path -LiteralPath $conf) {
+                  $sections = New-Object System.Collections.Generic.List[string]
+                  $raw = Get-Content -LiteralPath $conf -ErrorAction SilentlyContinue
+                  foreach ($l in $raw) {
+                      if ($l -match '^\s*\[([^\]]+)\]\s*$') {
+                          $secName = $Matches[1].Trim()
+                          if ($secName) { [void]$sections.Add($secName) }
+                      }
+                  }
+                  if ($sections.Count -gt 0) {
+                      $preferred = $sections | Where-Object { $_ -match 'gdrive|google|drive' } | Select-Object -First 1
+                      if ($preferred) { return $preferred }
+                      return $sections[0]
+                  }
+              }
+              $rclone = Get-RclonePath
               $prevEap = $ErrorActionPreference
               $ErrorActionPreference = 'Continue'
               $lines = & $rclone listremotes --config $conf 2>$null
@@ -284,18 +297,10 @@ jobs:
               $global:LASTEXITCODE = 0
               $ErrorActionPreference = $prevEap
               if ($rc -eq 0 -and $lines) {
-                  $clean = @($lines | ForEach-Object { ([string]$_).Trim().TrimEnd(':') } | Where-Object { $_ -ne '' })
+                  $clean = @($lines | ForEach-Object { ([string]$_).Trim().TrimEnd(':') } | Where-Object { $_ -ne '' -and $_ -notmatch '\s' })
                   $preferred = $clean | Where-Object { $_ -match 'gdrive|google|drive' } | Select-Object -First 1
                   if ($preferred) { return $preferred }
                   if ($clean.Count -gt 0) { return $clean[0] }
-              }
-              if (Test-Path -LiteralPath $conf) {
-                  $raw = Get-Content -LiteralPath $conf -ErrorAction SilentlyContinue
-                  foreach ($l in $raw) {
-                      if ($l -match '^\s*\[([^\]]+)\]\s*$') {
-                          return $Matches[1].Trim()
-                      }
-                  }
               }
               throw "No rclone remote found in $conf"
           }
@@ -1016,43 +1021,76 @@ jobs:
           . 'C:\Persist\scripts\lib.ps1'
 
           $logFile = 'C:\Persist\logs\mount-gdrive.log'
-          $rcloneExe = Get-RclonePath
-          $confPath = Get-RcloneConfPath
-          $remote = Get-RcloneRemote
+          $stderrFile = 'C:\Persist\logs\rclone-stderr.log'
+          try {
+              $rcloneExe = Get-RclonePath
+              $confPath = Get-RcloneConfPath
+              $remote = Get-RcloneRemote
+          } catch {
+              Write-RelayLog "mount-gdrive.ps1 initialization failed: $_" 'ERROR' $logFile
+              exit 1
+          }
 
           if (-not (Test-Path -LiteralPath 'C:\RcloneCache')) {
               New-Item -ItemType Directory -Path 'C:\RcloneCache' -Force | Out-Null
           }
 
-          Write-RelayLog "Starting rclone G: mount supervisor for remote '$remote'..." 'INFO' $logFile
+          Write-RelayLog "Starting rclone G: mount supervisor for remote '$remote' using $confPath..." 'INFO' $logFile
+          $useMinimalFlags = $false
 
           while (-not (Test-Path -LiteralPath 'C:\Persist\control\shutdown.flag')) {
-              $args = @(
-                  'mount',
-                  "${remote}:",
-                  'G:',
-                  '--config', $confPath,
-                  '--vfs-cache-mode', 'full',
-                  '--vfs-cache-max-size', '15G',
-                  '--vfs-write-back', '5s',
-                  '--buffer-size', '128M',
-                  '--vfs-cache-dir', 'C:\RcloneCache',
-                  '--vfs-cache-min-free-space', '10G',
-                  '--dir-cache-time', '72h',
-                  '--vfs-cache-max-age', '12h',
-                  '--poll-interval', '1m',
-                  '--drive-chunk-size', '128M',
-                  '--network-mode',
-                  '--volname', 'GDrive',
-                  '--rc',
-                  '--rc-addr', '127.0.0.1:5572',
-                  '--rc-no-auth',
-                  '--log-file', 'C:\Persist\logs\rclone-mount.log',
-                  '--log-level', 'INFO'
-              )
+              if ($useMinimalFlags) {
+                  $rcloneArgs = @(
+                      'mount',
+                      "${remote}:",
+                      'G:',
+                      '--config', $confPath,
+                      '--vfs-cache-mode', 'full',
+                      '--vfs-cache-max-size', '15G',
+                      '--vfs-write-back', '5s',
+                      '--buffer-size', '128M',
+                      '--vfs-cache-dir', 'C:\RcloneCache',
+                      '--dir-cache-time', '72h',
+                      '--vfs-cache-max-age', '12h',
+                      '--poll-interval', '1m',
+                      '--rc',
+                      '--rc-addr', '127.0.0.1:5572',
+                      '--rc-no-auth',
+                      '--log-file', 'C:\Persist\logs\rclone-mount.log',
+                      '--log-level', 'INFO'
+                  )
+              } else {
+                  $rcloneArgs = @(
+                      'mount',
+                      "${remote}:",
+                      'G:',
+                      '--config', $confPath,
+                      '--vfs-cache-mode', 'full',
+                      '--vfs-cache-max-size', '15G',
+                      '--vfs-write-back', '5s',
+                      '--buffer-size', '128M',
+                      '--vfs-cache-dir', 'C:\RcloneCache',
+                      '--vfs-cache-min-free-space', '10G',
+                      '--dir-cache-time', '72h',
+                      '--vfs-cache-max-age', '12h',
+                      '--poll-interval', '1m',
+                      '--drive-chunk-size', '128M',
+                      '--network-mode',
+                      '--volname', 'GDrive',
+                      '--rc',
+                      '--rc-addr', '127.0.0.1:5572',
+                      '--rc-no-auth',
+                      '--log-file', 'C:\Persist\logs\rclone-mount.log',
+                      '--log-level', 'INFO'
+                  )
+              }
 
-              Write-RelayLog 'Launching rclone mount G:...' 'INFO' $logFile
-              $proc = Start-Process -FilePath $rcloneExe -ArgumentList $args -PassThru -WindowStyle Hidden
+              if (Test-Path -LiteralPath $stderrFile) {
+                  Remove-Item -LiteralPath $stderrFile -Force -ErrorAction SilentlyContinue
+              }
+
+              Write-RelayLog "Launching rclone mount G: (minimal=$useMinimalFlags)..." 'INFO' $logFile
+              $proc = Start-Process -FilePath $rcloneExe -ArgumentList $rcloneArgs -RedirectStandardError $stderrFile -PassThru -WindowStyle Hidden
               while (-not $proc.HasExited) {
                   if (Test-Path -LiteralPath 'C:\Persist\control\shutdown.flag') {
                       Write-RelayLog 'shutdown.flag detected; flushing and stopping rclone mount...' 'INFO' $logFile
@@ -1065,8 +1103,16 @@ jobs:
               if (Test-Path -LiteralPath 'C:\Persist\control\shutdown.flag') {
                   break
               }
-              Write-RelayLog "rclone mount exited with code $($proc.ExitCode); restarting in 3s..." 'WARN' $logFile
-              Start-Sleep -Seconds 3
+              $errDetail = ''
+              if (Test-Path -LiteralPath $stderrFile) {
+                  $errDetail = ((Get-Content -LiteralPath $stderrFile -Tail 10 -ErrorAction SilentlyContinue) -join ' | ').Trim()
+              }
+              Write-RelayLog "rclone mount exited with code $($proc.ExitCode) ($errDetail); restarting in 2s..." 'WARN' $logFile
+              if ($proc.ExitCode -eq 2 -and -not $useMinimalFlags) {
+                  $useMinimalFlags = $true
+                  Write-RelayLog 'Switching to minimal rclone mount flag set after exit code 2.' 'WARN' $logFile
+              }
+              Start-Sleep -Seconds 2
           }
           Write-RelayLog 'mount-gdrive.ps1 supervisor stopped.' 'INFO' $logFile
           '@
@@ -2267,10 +2313,14 @@ jobs:
             Write-RelayLog "Enable-MMAgent warning: $_" 'WARN'
           }
 
-          Write-RelayLog 'Installing rclone, winfsp, googlechrome, vb-cable, and vcredist140...'
+          $chocoPkgs = @('rclone', 'winfsp', 'vb-cable', 'vcredist140')
+          if (-not (Test-Path -LiteralPath 'C:\Program Files\Google\Chrome\Application\chrome.exe') -and -not (Test-Path -LiteralPath 'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe')) {
+            $chocoPkgs += 'googlechrome'
+          }
+          Write-RelayLog "Installing $($chocoPkgs -join ', ')..."
           $prevEap = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
-          & choco install rclone winfsp googlechrome vb-cable vcredist140 -y --no-progress
+          & choco install @chocoPkgs -y --no-progress
           $chocoRc = $LASTEXITCODE
           $global:LASTEXITCODE = 0
           $ErrorActionPreference = $prevEap
@@ -2281,6 +2331,9 @@ jobs:
           $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
           $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
           $env:PATH = "$machinePath;$userPath"
+
+          Set-Service -Name 'WinFsp.Launcher' -StartupType Automatic -ErrorAction SilentlyContinue
+          Start-Service -Name 'WinFsp.Launcher' -ErrorAction SilentlyContinue
 
           Write-RelayLog 'Writing vdd_settings.xml and installing Virtual-Display-Driver...'
           $vddXml = @(
@@ -2600,26 +2653,25 @@ jobs:
           }
 
           $rcloneConfTarget = Get-RcloneConfPath
-          $rcloneConfDir = Split-Path -Parent $rcloneConfTarget
-          if (-not (Test-Path -LiteralPath $rcloneConfDir)) {
-            New-Item -ItemType Directory -Path $rcloneConfDir -Force | Out-Null
-          }
+          $userRcloneConf = 'C:\Users\runneradmin\AppData\Roaming\rclone\rclone.conf'
           $restoredRclone = 'C:\Persist\state\rclone.conf'
           if ($env:RCLONE_CONF_B64) {
             $decodedBytes = [Convert]::FromBase64String(([string]$env:RCLONE_CONF_B64).Trim())
             $decodedConf = [System.Text.Encoding]::UTF8.GetString($decodedBytes)
             Write-Utf8NoBom -Path $rcloneConfTarget -Content $decodedConf
+            Write-Utf8NoBom -Path $userRcloneConf -Content $decodedConf
             Write-Utf8NoBom -Path $restoredRclone -Content $decodedConf
-            Write-RelayLog 'Restored rclone.conf from RCLONE_CONF_B64.'
+            Write-RelayLog "Restored rclone.conf from RCLONE_CONF_B64 (remote: $(Get-RcloneRemote))."
           } elseif (Test-Path -LiteralPath $restoredRclone) {
             Copy-Item -LiteralPath $restoredRclone -Destination $rcloneConfTarget -Force
-            Write-RelayLog 'Restored rclone.conf from vault state.'
+            Write-Utf8NoBom -Path $userRcloneConf -Content ([System.IO.File]::ReadAllText($restoredRclone))
+            Write-RelayLog "Restored rclone.conf from vault state (remote: $(Get-RcloneRemote))."
           } else {
             throw 'rclone.conf missing: neither RCLONE_CONF_B64 secret nor restored vault rclone.conf found.'
           }
 
-          Write-RelayLog 'Starting Google Drive mount supervisor (G:\)...'
-          Start-Detached -TaskName 'RelayMountGDrive' -Exe 'powershell.exe' -Arguments '-NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\mount-gdrive.ps1"'
+          Write-RelayLog 'Starting Google Drive mount supervisor (G:\) as SYSTEM...'
+          Start-Detached -TaskName 'RelayMountGDrive' -Exe 'powershell.exe' -Arguments '-NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\mount-gdrive.ps1"' -AsSystem
 
           $gReady = $false
           for ($i = 1; $i -le 30; $i++) {
@@ -2636,7 +2688,10 @@ jobs:
             Start-Sleep -Seconds 2
           }
           if (-not $gReady) {
-            throw 'G:\ Google Drive mount or rclone RC (127.0.0.1:5572) did not become ready within 60s.'
+            $mLog = if (Test-Path -LiteralPath 'C:\Persist\logs\mount-gdrive.log') { (Get-Content -LiteralPath 'C:\Persist\logs\mount-gdrive.log' -Tail 20) -join "`n" } else { 'no mount-gdrive.log' }
+            $rLog = if (Test-Path -LiteralPath 'C:\Persist\logs\rclone-mount.log') { (Get-Content -LiteralPath 'C:\Persist\logs\rclone-mount.log' -Tail 20) -join "`n" } else { 'no rclone-mount.log' }
+            $eLog = if (Test-Path -LiteralPath 'C:\Persist\logs\rclone-stderr.log') { (Get-Content -LiteralPath 'C:\Persist\logs\rclone-stderr.log' -Tail 20) -join "`n" } else { 'no rclone-stderr.log' }
+            throw "G:\ Google Drive mount or rclone RC (127.0.0.1:5572) did not become ready within 60s.`n--- mount-gdrive.log ---`n$mLog`n--- rclone-stderr.log ---`n$eLog`n--- rclone-mount.log ---`n$rLog"
           }
           Write-RelayLog 'G:\ Google Drive mount is online and RC is responding.'
 
@@ -2725,7 +2780,7 @@ jobs:
 
           Write-RelayLog 'Starting SYSTEM daemon and 60s live sync-daemon...'
           Start-Detached -TaskName 'RelaySystemDaemon' -Exe 'powershell.exe' -Arguments '-NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\daemon.ps1"' -AsSystem
-          Start-Detached -TaskName 'RelaySyncDaemon' -Exe 'powershell.exe' -Arguments '-NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\sync-daemon.ps1"'
+          Start-Detached -TaskName 'RelaySyncDaemon' -Exe 'powershell.exe' -Arguments '-NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\sync-daemon.ps1"' -AsSystem
           $global:LASTEXITCODE = 0
           Write-RelayLog 'Step 03b completed successfully.'
 
@@ -3052,7 +3107,7 @@ jobs:
               try {
                 if (-not (Test-Path -LiteralPath 'G:\')) {
                   Write-RelayLog 'Health check: G:\ unavailable; ensuring mount-gdrive.ps1 is running...' 'WARN'
-                  Start-Detached -TaskName 'RelayMountGDrive' -Exe 'powershell.exe' -Arguments '-NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\mount-gdrive.ps1"'
+                  Start-Detached -TaskName 'RelayMountGDrive' -Exe 'powershell.exe' -Arguments '-NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\mount-gdrive.ps1"' -AsSystem
                 }
                 $tAgent = Get-ScheduledTask -TaskName 'RelayStudioAgent' -ErrorAction SilentlyContinue
                 if (-not $tAgent -or $tAgent.State -ne 'Running') {
