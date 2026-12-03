@@ -2275,6 +2275,8 @@ jobs:
             Write-RelayLog "Chocolatey returned exit code $chocoRc; verifying installed binaries..." 'WARN'
           }
 
+          Start-Service -Name 'WinFsp.Launcher' -ErrorAction SilentlyContinue
+
           $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
           $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
           $env:PATH = "$machinePath;$userPath"
