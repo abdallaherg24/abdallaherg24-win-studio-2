@@ -175,7 +175,6 @@ jobs:
           & powercfg /change hibernate-timeout-ac 0 | Out-Null
           & powercfg /change monitor-timeout-ac 0 | Out-Null
           & powercfg /change disk-timeout-ac 0 | Out-Null
-          $global:LASTEXITCODE = 0
 
           $persPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization'
           if (-not (Test-Path -LiteralPath $persPath)) {
@@ -196,7 +195,6 @@ jobs:
 
           if (-not (Get-Command '7z.exe' -ErrorAction SilentlyContinue) -and -not (Test-Path -LiteralPath 'C:\Program Files\7-Zip\7z.exe')) {
             & choco install 7zip -y --no-progress
-            $global:LASTEXITCODE = 0
           }
 
           $libScript = @'
@@ -273,34 +271,26 @@ jobs:
           }
 
           function Get-RcloneRemote {
-              $conf = Get-RcloneConfPath
-              if (Test-Path -LiteralPath $conf) {
-                  $sections = New-Object System.Collections.Generic.List[string]
-                  $raw = Get-Content -LiteralPath $conf -ErrorAction SilentlyContinue
-                  foreach ($l in $raw) {
-                      if ($l -match '^\s*\[([^\]]+)\]\s*$') {
-                          $secName = $Matches[1].Trim()
-                          if ($secName) { [void]$sections.Add($secName) }
-                      }
-                  }
-                  if ($sections.Count -gt 0) {
-                      $preferred = $sections | Where-Object { $_ -match 'gdrive|google|drive' } | Select-Object -First 1
-                      if ($preferred) { return $preferred }
-                      return $sections[0]
-                  }
-              }
               $rclone = Get-RclonePath
+              $conf = Get-RcloneConfPath
               $prevEap = $ErrorActionPreference
               $ErrorActionPreference = 'Continue'
               $lines = & $rclone listremotes --config $conf 2>$null
               $rc = $LASTEXITCODE
-              $global:LASTEXITCODE = 0
               $ErrorActionPreference = $prevEap
               if ($rc -eq 0 -and $lines) {
-                  $clean = @($lines | ForEach-Object { ([string]$_).Trim().TrimEnd(':') } | Where-Object { $_ -ne '' -and $_ -notmatch '\s' })
+                  $clean = @($lines | ForEach-Object { ([string]$_).Trim().TrimEnd(':') } | Where-Object { $_ -ne '' })
                   $preferred = $clean | Where-Object { $_ -match 'gdrive|google|drive' } | Select-Object -First 1
                   if ($preferred) { return $preferred }
                   if ($clean.Count -gt 0) { return $clean[0] }
+              }
+              if (Test-Path -LiteralPath $conf) {
+                  $raw = Get-Content -LiteralPath $conf -ErrorAction SilentlyContinue
+                  foreach ($l in $raw) {
+                      if ($l -match '^\s*\[([^\]]+)\]\s*$') {
+                          return $Matches[1].Trim()
+                      }
+                  }
               }
               throw "No rclone remote found in $conf"
           }
@@ -339,7 +329,6 @@ jobs:
                   $ErrorActionPreference = 'Continue'
                   $out = & $ghExe @GhArgs 2>&1
                   $exitCode = $LASTEXITCODE
-                  $global:LASTEXITCODE = 0
                   $ErrorActionPreference = $prevEap
 
                   $text = (($out | ForEach-Object { [string]$_ }) -join "`n").Trim()
@@ -480,7 +469,6 @@ jobs:
               $ErrorActionPreference = 'Continue'
               $out = & $tsExe ip -4 2>$null
               $rc = $LASTEXITCODE
-              $global:LASTEXITCODE = 0
               $ErrorActionPreference = $prevEap
               if ($rc -eq 0 -and $out) {
                   $ip = ([string]($out | Select-Object -First 1)).Trim()
@@ -512,7 +500,6 @@ jobs:
                   $ErrorActionPreference = 'Continue'
                   $out = & $tsExe up "--authkey=$authKey" "--hostname=$($cfg.ts_hostname)" '--accept-dns=false' '--reset' 2>&1
                   $rc = $LASTEXITCODE
-                  $global:LASTEXITCODE = 0
                   $ErrorActionPreference = $prevEap
                   if ($rc -eq 0) {
                       $connected = $true
@@ -548,11 +535,9 @@ jobs:
                   $ErrorActionPreference = 'Continue'
                   & $tsExe down 2>$null | Out-Null
                   & $tsExe logout 2>$null | Out-Null
-                  $global:LASTEXITCODE = 0
                   $ErrorActionPreference = $prevEap
               } catch {
               }
-              $global:LASTEXITCODE = 0
               $svc = Get-Service -Name 'Tailscale' -ErrorAction SilentlyContinue
               if ($svc -and $svc.Status -ne 'Stopped') {
                   Stop-Service -Name 'Tailscale' -Force -ErrorAction SilentlyContinue
@@ -602,7 +587,6 @@ jobs:
               $prevEap = $ErrorActionPreference
               $ErrorActionPreference = 'Continue'
               $qOut = & quser.exe 2>&1
-              $global:LASTEXITCODE = 0
               $ErrorActionPreference = $prevEap
               foreach ($line in $qOut) {
                   $s = [string]$line
@@ -615,7 +599,6 @@ jobs:
                           $prev2 = $ErrorActionPreference
                           $ErrorActionPreference = 'Continue'
                           & tscon.exe $id /dest:console 2>&1 | Out-Null
-                          $global:LASTEXITCODE = 0
                           $ErrorActionPreference = $prev2
                       }
                   }
@@ -737,7 +720,6 @@ jobs:
                   $prevEap = $ErrorActionPreference
                   $ErrorActionPreference = 'Continue'
                   & cmd.exe /c "rmdir `"$MountDir`"" 2>$null | Out-Null
-                  $global:LASTEXITCODE = 0
                   $ErrorActionPreference = $prevEap
                   if (Test-Path -LiteralPath $MountDir) {
                       throw "Mount directory $MountDir already exists and could not be removed."
@@ -760,7 +742,6 @@ jobs:
               $ErrorActionPreference = 'Continue'
               $mkOut = & cmd.exe /c "mklink /D `"$MountDir`" `"$deviceRoot`"" 2>&1
               $mkRc = $LASTEXITCODE
-              $global:LASTEXITCODE = 0
               $ErrorActionPreference = $prevEap2
               if ($mkRc -ne 0) {
                   try { Remove-CimInstance -InputObject $shadow -ErrorAction SilentlyContinue } catch {}
@@ -781,7 +762,6 @@ jobs:
                   $prevEap = $ErrorActionPreference
                   $ErrorActionPreference = 'Continue'
                   & cmd.exe /c "rmdir `"$($SnapshotInfo.MountDir)`"" 2>$null | Out-Null
-                  $global:LASTEXITCODE = 0
                   $ErrorActionPreference = $prevEap
               }
               if ($SnapshotInfo.ShadowId) {
@@ -812,7 +792,6 @@ jobs:
                   if ($LASTEXITCODE -ne 0) {
                       Write-RelayLog "Final sync-profiles exited with code $LASTEXITCODE" 'WARN'
                   }
-                  $global:LASTEXITCODE = 0
               } finally {
                   if ($snap) {
                       Remove-Snapshot -SnapshotInfo $snap
@@ -844,13 +823,11 @@ jobs:
                       $prevEap = $ErrorActionPreference
                       $ErrorActionPreference = 'Continue'
                       & cmd.exe /c "rmdir `"$LinkPath`"" 2>$null | Out-Null
-                      $global:LASTEXITCODE = 0
                       $ErrorActionPreference = $prevEap
                   } else {
                       $prevEap2 = $ErrorActionPreference
                       $ErrorActionPreference = 'Continue'
                       & robocopy.exe $LinkPath $TargetPath /E /XC /XN /XO /R:1 /W:1 | Out-Null
-                      $global:LASTEXITCODE = 0
                       $ErrorActionPreference = $prevEap2
                       Remove-Item -LiteralPath $LinkPath -Recurse -Force
                   }
@@ -860,7 +837,6 @@ jobs:
               $ErrorActionPreference = 'Continue'
               $mkOut = & cmd.exe /c "mklink /J `"$LinkPath`" `"$TargetPath`"" 2>&1
               $mkRc = $LASTEXITCODE
-              $global:LASTEXITCODE = 0
               $ErrorActionPreference = $prevEap3
               if ($mkRc -ne 0) {
                   throw "mklink /J '$LinkPath' -> '$TargetPath' failed ($mkRc): $mkOut"
@@ -1021,21 +997,15 @@ jobs:
           . 'C:\Persist\scripts\lib.ps1'
 
           $logFile = 'C:\Persist\logs\mount-gdrive.log'
-          $stderrFile = 'C:\Persist\logs\rclone-stderr.log'
-          try {
-              $rcloneExe = Get-RclonePath
-              $confPath = Get-RcloneConfPath
-              $remote = Get-RcloneRemote
-          } catch {
-              Write-RelayLog "mount-gdrive.ps1 initialization failed: $_" 'ERROR' $logFile
-              exit 1
-          }
+          $rcloneExe = Get-RclonePath
+          $confPath = Get-RcloneConfPath
+          $remote = Get-RcloneRemote
 
           if (-not (Test-Path -LiteralPath 'C:\RcloneCache')) {
               New-Item -ItemType Directory -Path 'C:\RcloneCache' -Force | Out-Null
           }
 
-          Write-RelayLog "Starting rclone G: mount supervisor for remote '$remote' using $confPath..." 'INFO' $logFile
+          Write-RelayLog "Starting rclone G: mount supervisor for remote '$remote'..." 'INFO' $logFile
           $useMinimalFlags = $false
 
           while (-not (Test-Path -LiteralPath 'C:\Persist\control\shutdown.flag')) {
@@ -1046,13 +1016,7 @@ jobs:
                       'G:',
                       '--config', $confPath,
                       '--vfs-cache-mode', 'full',
-                      '--vfs-cache-max-size', '15G',
-                      '--vfs-write-back', '5s',
-                      '--buffer-size', '128M',
-                      '--vfs-cache-dir', 'C:\RcloneCache',
-                      '--dir-cache-time', '72h',
-                      '--vfs-cache-max-age', '12h',
-                      '--poll-interval', '1m',
+                      '--cache-dir', 'C:\RcloneCache',
                       '--rc',
                       '--rc-addr', '127.0.0.1:5572',
                       '--rc-no-auth',
@@ -1069,13 +1033,12 @@ jobs:
                       '--vfs-cache-max-size', '15G',
                       '--vfs-write-back', '5s',
                       '--buffer-size', '128M',
-                      '--vfs-cache-dir', 'C:\RcloneCache',
+                      '--cache-dir', 'C:\RcloneCache',
                       '--vfs-cache-min-free-space', '10G',
                       '--dir-cache-time', '72h',
                       '--vfs-cache-max-age', '12h',
                       '--poll-interval', '1m',
                       '--drive-chunk-size', '128M',
-                      '--network-mode',
                       '--volname', 'GDrive',
                       '--rc',
                       '--rc-addr', '127.0.0.1:5572',
@@ -1085,12 +1048,8 @@ jobs:
                   )
               }
 
-              if (Test-Path -LiteralPath $stderrFile) {
-                  Remove-Item -LiteralPath $stderrFile -Force -ErrorAction SilentlyContinue
-              }
-
               Write-RelayLog "Launching rclone mount G: (minimal=$useMinimalFlags)..." 'INFO' $logFile
-              $proc = Start-Process -FilePath $rcloneExe -ArgumentList $rcloneArgs -RedirectStandardError $stderrFile -PassThru -WindowStyle Hidden
+              $proc = Start-Process -FilePath $rcloneExe -ArgumentList $rcloneArgs -PassThru -WindowStyle Hidden
               while (-not $proc.HasExited) {
                   if (Test-Path -LiteralPath 'C:\Persist\control\shutdown.flag') {
                       Write-RelayLog 'shutdown.flag detected; flushing and stopping rclone mount...' 'INFO' $logFile
@@ -1100,19 +1059,17 @@ jobs:
                   }
                   Start-Sleep -Seconds 2
               }
+              try { $proc.WaitForExit() } catch {}
               if (Test-Path -LiteralPath 'C:\Persist\control\shutdown.flag') {
                   break
               }
-              $errDetail = ''
-              if (Test-Path -LiteralPath $stderrFile) {
-                  $errDetail = ((Get-Content -LiteralPath $stderrFile -Tail 10 -ErrorAction SilentlyContinue) -join ' | ').Trim()
-              }
-              Write-RelayLog "rclone mount exited with code $($proc.ExitCode) ($errDetail); restarting in 2s..." 'WARN' $logFile
-              if ($proc.ExitCode -eq 2 -and -not $useMinimalFlags) {
+              $exitCode = $proc.ExitCode
+              Write-RelayLog "rclone mount exited with code $exitCode; restarting in 3s..." 'WARN' $logFile
+              if ($exitCode -eq 2 -and -not $useMinimalFlags) {
+                  Write-RelayLog 'Exit code 2 detected; falling back to minimal rclone mount flags.' 'WARN' $logFile
                   $useMinimalFlags = $true
-                  Write-RelayLog 'Switching to minimal rclone mount flag set after exit code 2.' 'WARN' $logFile
               }
-              Start-Sleep -Seconds 2
+              Start-Sleep -Seconds 3
           }
           Write-RelayLog 'mount-gdrive.ps1 supervisor stopped.' 'INFO' $logFile
           '@
@@ -1130,6 +1087,7 @@ jobs:
           $cfg = Get-RelayConfig
           $sub = $cfg.profile_subdir
           $rcloneExe = Get-RclonePath
+          $confPath = Get-RcloneConfPath
           $excludesFile = 'C:\Persist\config\rclone-excludes.txt'
 
           if (-not (Test-Path -LiteralPath 'G:\')) {
@@ -1175,9 +1133,8 @@ jobs:
                       Write-RelayLog "Restoring $gProfiles -> W:\Profiles..."
                       $prevEap = $ErrorActionPreference
                       $ErrorActionPreference = 'Continue'
-                      & $rcloneExe sync $gProfiles 'W:\Profiles' '--max-delete' '500' '--exclude-from' $excludesFile '--transfers' '8' '--checkers' '8'
+                      & $rcloneExe sync $gProfiles 'W:\Profiles' '--config' $confPath '--max-delete' '500' '--exclude-from' $excludesFile '--transfers' '8' '--checkers' '8'
                       $rc1 = $LASTEXITCODE
-                      $global:LASTEXITCODE = 0
                       $ErrorActionPreference = $prevEap
                       if ($rc1 -ne 0) {
                           throw "rclone sync down (Profiles) failed with code $rc1"
@@ -1191,9 +1148,8 @@ jobs:
                       Write-RelayLog "Restoring $gRam -> W:\RAM..."
                       $prevEap2 = $ErrorActionPreference
                       $ErrorActionPreference = 'Continue'
-                      & $rcloneExe sync $gRam 'W:\RAM' '--max-delete' '500' '--exclude-from' $excludesFile '--transfers' '8' '--checkers' '8'
+                      & $rcloneExe sync $gRam 'W:\RAM' '--config' $confPath '--max-delete' '500' '--exclude-from' $excludesFile '--transfers' '8' '--checkers' '8'
                       $rc2 = $LASTEXITCODE
-                      $global:LASTEXITCODE = 0
                       $ErrorActionPreference = $prevEap2
                       if ($rc2 -ne 0) {
                           throw "rclone sync down (RAM) failed with code $rc2"
@@ -1220,9 +1176,8 @@ jobs:
                   if (Test-Path -LiteralPath $wProfiles) {
                       $prevEap3 = $ErrorActionPreference
                       $ErrorActionPreference = 'Continue'
-                      & $rcloneExe sync $wProfiles $gProfiles '--max-delete' '500' '--exclude-from' $excludesFile '--local-no-check-updated' '--transfers' '8' '--checkers' '8'
+                      & $rcloneExe sync $wProfiles $gProfiles '--config' $confPath '--max-delete' '500' '--exclude-from' $excludesFile '--local-no-check-updated' '--transfers' '8' '--checkers' '8'
                       $rcUp1 = $LASTEXITCODE
-                      $global:LASTEXITCODE = 0
                       $ErrorActionPreference = $prevEap3
                       if ($rcUp1 -ne 0) {
                           Write-RelayLog "rclone sync up (Profiles) returned code $rcUp1" 'WARN'
@@ -1232,9 +1187,8 @@ jobs:
                   if (Test-Path -LiteralPath $wRam) {
                       $prevEap4 = $ErrorActionPreference
                       $ErrorActionPreference = 'Continue'
-                      & $rcloneExe sync $wRam $gRam '--max-delete' '500' '--exclude-from' $excludesFile '--local-no-check-updated' '--transfers' '8' '--checkers' '8'
+                      & $rcloneExe sync $wRam $gRam '--config' $confPath '--max-delete' '500' '--exclude-from' $excludesFile '--local-no-check-updated' '--transfers' '8' '--checkers' '8'
                       $rcUp2 = $LASTEXITCODE
-                      $global:LASTEXITCODE = 0
                       $ErrorActionPreference = $prevEap4
                       if ($rcUp2 -ne 0) {
                           Write-RelayLog "rclone sync up (RAM) returned code $rcUp2" 'WARN'
@@ -1248,7 +1202,6 @@ jobs:
               }
               $mutex.Dispose()
           }
-          $global:LASTEXITCODE = 0
           '@
           [System.IO.File]::WriteAllText('C:\Persist\scripts\sync-profiles.ps1', $syncProfilesScript, $utf8NoBom)
 
@@ -1271,7 +1224,6 @@ jobs:
               }
               try {
                   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\Persist\scripts\sync-profiles.ps1' -Direction up
-                  $global:LASTEXITCODE = 0
               } catch {
                   Write-RelayLog "sync-daemon iteration error: $_" 'WARN' $logFile
               }
@@ -1334,7 +1286,6 @@ jobs:
           $json = ConvertTo-Json -InputObject $stateObj -Depth 10
           Write-Utf8NoBom -Path 'C:\Persist\state\open-state.json' -Content $json
           Write-RelayLog "scan.ps1 saved open-state.json (tabs=$($tabs.Count), apps=$($apps.Count))."
-          $global:LASTEXITCODE = 0
           '@
           [System.IO.File]::WriteAllText('C:\Persist\scripts\scan.ps1', $scanScript, $utf8NoBom)
 
@@ -1439,7 +1390,6 @@ jobs:
                   Invoke-InUserSession -TaskName 'RelayTelegram' -Exe $tgExe -Arguments '-workdir "W:\Profiles\TelegramData"'
               }
           }
-          $global:LASTEXITCODE = 0
           '@
           [System.IO.File]::WriteAllText('C:\Persist\scripts\launch-apps.ps1', $launchAppsScript, $utf8NoBom)
 
@@ -1568,7 +1518,7 @@ jobs:
               if (-not $proc) {
                   $anyProc = Get-Process -Name 'TikTok LIVE Studio' -ErrorAction SilentlyContinue | Select-Object -First 1
                   if (-not $anyProc) {
-                      Write-RelayLog "Launching TikTok LIVE Studio.exe with --force-renderer-accessibility..." 'INFO' $logFile
+                      Write-RelayLog 'Launching TikTok LIVE Studio.exe with --force-renderer-accessibility...' 'INFO' $logFile
                       Start-Process -FilePath $ExePath -ArgumentList '--force-renderer-accessibility' -WorkingDirectory (Split-Path -Parent $ExePath)
                   }
                   for ($w = 1; $w -le 30; $w++) {
@@ -1991,7 +1941,6 @@ jobs:
           $sc3.IconLocation = 'shell32.dll,137'
           $sc3.Save()
 
-          $global:LASTEXITCODE = 0
           Write-Host 'Step 01 completed: studio scripts, config, and desktop shortcuts initialized.'
 
       - name: 02 Restrict RDP to Tailscale CIDR and install Tailscale stopped
@@ -2008,7 +1957,6 @@ jobs:
           $ErrorActionPreference = 'Continue'
           & net.exe user runneradmin $env:RDP_PASSWORD 2>&1 | Out-Null
           $netRc = $LASTEXITCODE
-          $global:LASTEXITCODE = 0
           $ErrorActionPreference = $prevEap
           if ($netRc -ne 0) {
             throw "Failed to set runneradmin password (exit=$netRc)"
@@ -2050,7 +1998,6 @@ jobs:
           $ErrorActionPreference = 'Continue'
           & choco install tailscale -y --no-progress
           $chocoRc = $LASTEXITCODE
-          $global:LASTEXITCODE = 0
           $ErrorActionPreference = $prevEap2
           if ($chocoRc -ne 0 -and -not (Test-Path -LiteralPath 'C:\Program Files\Tailscale\tailscale.exe')) {
             $msiPath = 'C:\Persist\control\tailscale-setup.msi'
@@ -2070,7 +2017,6 @@ jobs:
             }
           }
           Stop-TailscaleNow
-          $global:LASTEXITCODE = 0
           Write-RelayLog 'Step 02 completed: RDP locked to 100.64.0.0/10 and Tailscale installed & stopped.'
 
       - name: 03 Determine boot mode and restore encrypted 7z state
@@ -2144,7 +2090,6 @@ jobs:
             $ErrorActionPreference = 'Continue'
             & $sevenZip x -y $passArg $outArg $archivePath | Out-Null
             $zRc = $LASTEXITCODE
-            $global:LASTEXITCODE = 0
             $ErrorActionPreference = $prevEap
             if ($zRc -ne 0) {
               throw "7z decryption/extraction failed with exit code $zRc"
@@ -2160,7 +2105,6 @@ jobs:
           } else {
             Write-RelayLog "Skipping 7z state extraction for boot mode '$bootMode'."
           }
-          $global:LASTEXITCODE = 0
 
       - name: 03b Setup Pagefile audio VDD W drive G drive junctions and TikTok Studio
         run: |
@@ -2314,15 +2258,18 @@ jobs:
           }
 
           $chocoPkgs = @('rclone', 'winfsp', 'vb-cable', 'vcredist140')
-          if (-not (Test-Path -LiteralPath 'C:\Program Files\Google\Chrome\Application\chrome.exe') -and -not (Test-Path -LiteralPath 'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe')) {
+          $chromeInstalled = (Test-Path -LiteralPath 'C:\Program Files\Google\Chrome\Application\chrome.exe') -or (Test-Path -LiteralPath 'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe')
+          if (-not $chromeInstalled) {
             $chocoPkgs += 'googlechrome'
+          } else {
+            Write-RelayLog 'Google Chrome already installed; skipping googlechrome package.'
           }
-          Write-RelayLog "Installing $($chocoPkgs -join ', ')..."
+
+          Write-RelayLog "Installing Chocolatey packages ($($chocoPkgs -join ', '))..."
           $prevEap = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
           & choco install @chocoPkgs -y --no-progress
           $chocoRc = $LASTEXITCODE
-          $global:LASTEXITCODE = 0
           $ErrorActionPreference = $prevEap
           if ($chocoRc -ne 0) {
             Write-RelayLog "Chocolatey returned exit code $chocoRc; verifying installed binaries..." 'WARN'
@@ -2331,9 +2278,6 @@ jobs:
           $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
           $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
           $env:PATH = "$machinePath;$userPath"
-
-          Set-Service -Name 'WinFsp.Launcher' -StartupType Automatic -ErrorAction SilentlyContinue
-          Start-Service -Name 'WinFsp.Launcher' -ErrorAction SilentlyContinue
 
           Write-RelayLog 'Writing vdd_settings.xml and installing Virtual-Display-Driver...'
           $vddXml = @(
@@ -2401,7 +2345,6 @@ jobs:
                     & $devcon.FullName install $infFile.FullName 'Root\MttVDD' 2>$null | Out-Null
                   }
                   & pnputil.exe /add-driver $infFile.FullName /install 2>$null | Out-Null
-                  $global:LASTEXITCODE = 0
                 }
               }
               Remove-Item -LiteralPath $vddFile -Force -ErrorAction SilentlyContinue
@@ -2409,9 +2352,8 @@ jobs:
           } catch {
             Write-RelayLog "Virtual-Display-Driver install warning: $_" 'WARN'
           }
-          $global:LASTEXITCODE = 0
 
-          Write-RelayLog 'Configuring display resolutions (1280x720@60Hz / 1920x1080@60Hz) via Win32 ChangeDisplaySettingsEx...'
+          Write-RelayLog 'Configuring display resolutions (1920x1080@60Hz / 1280x720@60Hz) via Win32 ChangeDisplaySettingsEx...'
           $dispCs = '
           using System;
           using System.Runtime.InteropServices;
@@ -2629,7 +2571,6 @@ jobs:
             $ErrorActionPreference = 'Continue'
             $dpOut = & diskpart.exe /s $dpScriptPath 2>&1
             $dpRc = $LASTEXITCODE
-            $global:LASTEXITCODE = 0
             $ErrorActionPreference = $prevDp
             if ($dpRc -ne 0 -or -not (Test-Path -LiteralPath 'W:\')) {
               throw "diskpart W:\ setup failed ($dpRc): $dpOut"
@@ -2661,16 +2602,17 @@ jobs:
             Write-Utf8NoBom -Path $rcloneConfTarget -Content $decodedConf
             Write-Utf8NoBom -Path $userRcloneConf -Content $decodedConf
             Write-Utf8NoBom -Path $restoredRclone -Content $decodedConf
-            Write-RelayLog "Restored rclone.conf from RCLONE_CONF_B64 (remote: $(Get-RcloneRemote))."
+            Write-RelayLog "Decoded RCLONE_CONF_B64 to $rcloneConfTarget."
           } elseif (Test-Path -LiteralPath $restoredRclone) {
-            Copy-Item -LiteralPath $restoredRclone -Destination $rcloneConfTarget -Force
-            Write-Utf8NoBom -Path $userRcloneConf -Content ([System.IO.File]::ReadAllText($restoredRclone))
-            Write-RelayLog "Restored rclone.conf from vault state (remote: $(Get-RcloneRemote))."
+            $restoredRaw = [System.IO.File]::ReadAllText($restoredRclone)
+            Write-Utf8NoBom -Path $rcloneConfTarget -Content $restoredRaw
+            Write-Utf8NoBom -Path $userRcloneConf -Content $restoredRaw
+            Write-RelayLog "Restored $rcloneConfTarget from vault state."
           } else {
             throw 'rclone.conf missing: neither RCLONE_CONF_B64 secret nor restored vault rclone.conf found.'
           }
 
-          Write-RelayLog 'Starting Google Drive mount supervisor (G:\) as SYSTEM...'
+          Write-RelayLog 'Starting Google Drive mount supervisor (RelayMountGDrive as SYSTEM)...'
           Start-Detached -TaskName 'RelayMountGDrive' -Exe 'powershell.exe' -Arguments '-NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\mount-gdrive.ps1"' -AsSystem
 
           $gReady = $false
@@ -2688,10 +2630,15 @@ jobs:
             Start-Sleep -Seconds 2
           }
           if (-not $gReady) {
-            $mLog = if (Test-Path -LiteralPath 'C:\Persist\logs\mount-gdrive.log') { (Get-Content -LiteralPath 'C:\Persist\logs\mount-gdrive.log' -Tail 20) -join "`n" } else { 'no mount-gdrive.log' }
-            $rLog = if (Test-Path -LiteralPath 'C:\Persist\logs\rclone-mount.log') { (Get-Content -LiteralPath 'C:\Persist\logs\rclone-mount.log' -Tail 20) -join "`n" } else { 'no rclone-mount.log' }
-            $eLog = if (Test-Path -LiteralPath 'C:\Persist\logs\rclone-stderr.log') { (Get-Content -LiteralPath 'C:\Persist\logs\rclone-stderr.log' -Tail 20) -join "`n" } else { 'no rclone-stderr.log' }
-            throw "G:\ Google Drive mount or rclone RC (127.0.0.1:5572) did not become ready within 60s.`n--- mount-gdrive.log ---`n$mLog`n--- rclone-stderr.log ---`n$eLog`n--- rclone-mount.log ---`n$rLog"
+            if (Test-Path -LiteralPath 'C:\Persist\logs\mount-gdrive.log') {
+              Write-Host '--- mount-gdrive.log ---'
+              Get-Content -LiteralPath 'C:\Persist\logs\mount-gdrive.log' -Tail 30 | ForEach-Object { Write-Host $_ }
+            }
+            if (Test-Path -LiteralPath 'C:\Persist\logs\rclone-mount.log') {
+              Write-Host '--- rclone-mount.log ---'
+              Get-Content -LiteralPath 'C:\Persist\logs\rclone-mount.log' -Tail 30 | ForEach-Object { Write-Host $_ }
+            }
+            throw 'G:\ Google Drive mount or rclone RC (127.0.0.1:5572) did not become ready within 60s.'
           }
           Write-RelayLog 'G:\ Google Drive mount is online and RC is responding.'
 
@@ -2710,11 +2657,9 @@ jobs:
             }
           }
 
-          Write-RelayLog 'Restoring profiles from G:\ to W:\...'
+          Write-RelayLog 'Restoring profiles from G:\WinStudio\Profiles\studio to W:\Profiles...'
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\Persist\scripts\sync-profiles.ps1' -Direction down
-          $syncRc = $LASTEXITCODE
-          $global:LASTEXITCODE = 0
-          if ($syncRc -ne 0 -or -not (Test-Path -LiteralPath 'W:\.restored-ok')) {
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath 'W:\.restored-ok')) {
             throw 'Profile restore down failed or W:\.restored-ok was not created.'
           }
 
@@ -2762,7 +2707,6 @@ jobs:
               $prevWg = $ErrorActionPreference
               $ErrorActionPreference = 'Continue'
               & winget.exe install --id 'ByteDance.TikTokLIVEStudio' -e --silent --accept-package-agreements --accept-source-agreements 2>&1 | Out-Null
-              $global:LASTEXITCODE = 0
               $ErrorActionPreference = $prevWg
               $studioExe = Find-TikTokStudioExe
             }
@@ -2778,10 +2722,9 @@ jobs:
           Ensure-JunctionLink -LinkPath (Join-Path $localBase 'TikTok LIVE Studio') -TargetPath 'W:\Profiles\TikTokStudio\Local'
           Ensure-JunctionLink -LinkPath (Join-Path $roamingBase 'Telegram Desktop') -TargetPath 'W:\Profiles\TelegramData'
 
-          Write-RelayLog 'Starting SYSTEM daemon and 60s live sync-daemon...'
+          Write-RelayLog 'Starting RelaySystemDaemon and RelaySyncDaemon as SYSTEM...'
           Start-Detached -TaskName 'RelaySystemDaemon' -Exe 'powershell.exe' -Arguments '-NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\daemon.ps1"' -AsSystem
           Start-Detached -TaskName 'RelaySyncDaemon' -Exe 'powershell.exe' -Arguments '-NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\sync-daemon.ps1"' -AsSystem
-          $global:LASTEXITCODE = 0
           Write-RelayLog 'Step 03b completed successfully.'
 
       - name: 04 Launch apps in user session, start agents, and handoff Tailscale IP
@@ -2795,7 +2738,6 @@ jobs:
           Ensure-ConsoleSession
           Write-RelayLog 'Launching browser and restored apps in interactive user session...'
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\Persist\scripts\launch-apps.ps1'
-          $global:LASTEXITCODE = 0
 
           Write-RelayLog 'Starting studio-agent.ps1 (STA UI Automation) in interactive user session...'
           Invoke-InUserSession -TaskName 'RelayStudioAgent' -Exe 'powershell.exe' -Arguments '-STA -NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\studio-agent.ps1"'
@@ -2846,7 +2788,6 @@ jobs:
           Remove-Marker -MarkerName $cfg.cancel_file
 
           $autoLive = Test-Path -LiteralPath 'C:\Persist\control\auto-live.enabled'
-          $global:LASTEXITCODE = 0
           Write-RelayLog '================ STUDIO MACHINE SUMMARY ================'
           Write-RelayLog "Boot Mode      : $bootMode"
           Write-RelayLog "Tailscale Host : $($cfg.ts_hostname)"
@@ -2882,7 +2823,6 @@ jobs:
             Stop-TailscaleNow
             Write-Utf8NoBom -Path 'C:\Persist\control\shutdown.flag' -Content 'boot-failure'
           }
-          $global:LASTEXITCODE = 0
 
       - name: 05 Run 24-7 session loop, live monitor, and handle auto or manual switch
         run: |
@@ -2901,7 +2841,6 @@ jobs:
           function New-PackedEncryptedState {
             param([string]$OutArchive = 'C:\Persist\control\studio-state.7z')
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\Persist\scripts\scan.ps1'
-            $global:LASTEXITCODE = 0
             $confPath = Get-RcloneConfPath
             if (Test-Path -LiteralPath $confPath) {
               Copy-Item -LiteralPath $confPath -Destination 'C:\Persist\state\rclone.conf' -Force
@@ -2930,7 +2869,6 @@ jobs:
             $ErrorActionPreference = 'Continue'
             & $sevenZip a -t7z -mx=3 -mhe=on $passArg $OutArchive 'C:\Persist\state\*' | Out-Null
             $zRc = $LASTEXITCODE
-            $global:LASTEXITCODE = 0
             $ErrorActionPreference = $prevEap
             if ($zRc -ne 0 -or -not (Test-Path -LiteralPath $OutArchive)) {
               throw "7z pack failed with code $zRc"
@@ -2944,7 +2882,6 @@ jobs:
             Write-Utf8NoBom -Path 'C:\Persist\control\request.status' -Content 'Handoff started: taking VSS snapshot and saving state...'
 
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\Persist\scripts\scan.ps1'
-            $global:LASTEXITCODE = 0
             Invoke-FinalSync
             $archive = New-PackedEncryptedState
             Publish-State -ArchivePath $archive
@@ -3036,7 +2973,6 @@ jobs:
             Write-Utf8NoBom -Path 'C:\Persist\control\shutdown.flag' -Content ((Get-Date).ToUniversalTime().ToString('o'))
             Write-Utf8NoBom -Path 'C:\Persist\control\request.status' -Content 'DONE: Zero-App-Closure studio handoff completed cleanly.'
             Start-Sleep -Seconds 3
-            $global:LASTEXITCODE = 0
             return $true
           }
 
@@ -3054,7 +2990,6 @@ jobs:
               try {
                 Write-Utf8NoBom -Path 'C:\Persist\control\request.status' -Content 'Saving profiles to G:\ and uploading encrypted state...'
                 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\Persist\scripts\sync-profiles.ps1' -Direction up
-                $global:LASTEXITCODE = 0
                 [void](Wait-RcloneFlush -TimeoutSec 60)
                 $arch = New-PackedEncryptedState
                 Publish-State -ArchivePath $arch
@@ -3106,7 +3041,7 @@ jobs:
               $lastHealthCheck = $now
               try {
                 if (-not (Test-Path -LiteralPath 'G:\')) {
-                  Write-RelayLog 'Health check: G:\ unavailable; ensuring mount-gdrive.ps1 is running...' 'WARN'
+                  Write-RelayLog 'Health check: G:\ unavailable; ensuring mount-gdrive.ps1 is running as SYSTEM...' 'WARN'
                   Start-Detached -TaskName 'RelayMountGDrive' -Exe 'powershell.exe' -Arguments '-NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\mount-gdrive.ps1"' -AsSystem
                 }
                 $tAgent = Get-ScheduledTask -TaskName 'RelayStudioAgent' -ErrorAction SilentlyContinue
@@ -3123,4 +3058,3 @@ jobs:
 
             Sleep-Poll -Seconds $pollSec
           }
-          $global:LASTEXITCODE = 0
