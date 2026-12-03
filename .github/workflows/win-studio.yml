@@ -523,6 +523,7 @@ jobs:
               }
               Write-Utf8NoBom -Path 'C:\Persist\control\ts-ip.txt' -Content $tsIp
               Write-Utf8NoBom -Path 'C:\Persist\control\tailscale-ready.flag' -Content ((Get-Date).ToUniversalTime().ToString('o'))
+              $global:LASTEXITCODE = 0
               Write-RelayLog "Tailscale online: $($cfg.ts_hostname) -> $tsIp"
               return $tsIp
           }
@@ -544,6 +545,7 @@ jobs:
               }
               Remove-Item -LiteralPath 'C:\Persist\control\tailscale-ready.flag' -Force -ErrorAction SilentlyContinue
               Remove-Item -LiteralPath 'C:\Persist\control\ts-ip.txt' -Force -ErrorAction SilentlyContinue
+              $global:LASTEXITCODE = 0
               Write-RelayLog 'Tailscale stopped and logged out.'
           }
 
@@ -603,6 +605,7 @@ jobs:
                       }
                   }
               }
+              $global:LASTEXITCODE = 0
           }
 
           function Invoke-InUserSession {
@@ -747,6 +750,7 @@ jobs:
                   try { Remove-CimInstance -InputObject $shadow -ErrorAction SilentlyContinue } catch {}
                   throw "mklink /D $MountDir failed ($mkRc): $mkOut"
               }
+              $global:LASTEXITCODE = 0
               Write-RelayLog "VSS snapshot created and linked at $MountDir -> $deviceRoot"
               return [PSCustomObject]@{
                   ShadowId   = $shadowId
@@ -773,6 +777,7 @@ jobs:
                   } catch {
                   }
               }
+              $global:LASTEXITCODE = 0
               Write-RelayLog 'VSS snapshot cleaned up.'
           }
 
@@ -800,6 +805,7 @@ jobs:
 
               [void](Wait-RcloneFlush -TimeoutSec 120)
               Write-Utf8NoBom -Path 'C:\Persist\control\sync.pause' -Content ((Get-Date).ToUniversalTime().ToString('o'))
+              $global:LASTEXITCODE = 0
               Write-RelayLog 'Final sync complete and sync.pause created.'
           }
 
@@ -841,6 +847,7 @@ jobs:
               if ($mkRc -ne 0) {
                   throw "mklink /J '$LinkPath' -> '$TargetPath' failed ($mkRc): $mkOut"
               }
+              $global:LASTEXITCODE = 0
               Write-RelayLog "Junction created: $LinkPath -> $TargetPath"
           }
 
@@ -1202,6 +1209,7 @@ jobs:
               }
               $mutex.Dispose()
           }
+          $global:LASTEXITCODE = 0
           '@
           [System.IO.File]::WriteAllText('C:\Persist\scripts\sync-profiles.ps1', $syncProfilesScript, $utf8NoBom)
 
@@ -1285,6 +1293,7 @@ jobs:
 
           $json = ConvertTo-Json -InputObject $stateObj -Depth 10
           Write-Utf8NoBom -Path 'C:\Persist\state\open-state.json' -Content $json
+          $global:LASTEXITCODE = 0
           Write-RelayLog "scan.ps1 saved open-state.json (tabs=$($tabs.Count), apps=$($apps.Count))."
           '@
           [System.IO.File]::WriteAllText('C:\Persist\scripts\scan.ps1', $scanScript, $utf8NoBom)
@@ -1390,6 +1399,7 @@ jobs:
                   Invoke-InUserSession -TaskName 'RelayTelegram' -Exe $tgExe -Arguments '-workdir "W:\Profiles\TelegramData"'
               }
           }
+          $global:LASTEXITCODE = 0
           '@
           [System.IO.File]::WriteAllText('C:\Persist\scripts\launch-apps.ps1', $launchAppsScript, $utf8NoBom)
 
@@ -1941,6 +1951,7 @@ jobs:
           $sc3.IconLocation = 'shell32.dll,137'
           $sc3.Save()
 
+          $global:LASTEXITCODE = 0
           Write-Host 'Step 01 completed: studio scripts, config, and desktop shortcuts initialized.'
 
       - name: 02 Restrict RDP to Tailscale CIDR and install Tailscale stopped
@@ -2017,6 +2028,7 @@ jobs:
             }
           }
           Stop-TailscaleNow
+          $global:LASTEXITCODE = 0
           Write-RelayLog 'Step 02 completed: RDP locked to 100.64.0.0/10 and Tailscale installed & stopped.'
 
       - name: 03 Determine boot mode and restore encrypted 7z state
@@ -2105,6 +2117,7 @@ jobs:
           } else {
             Write-RelayLog "Skipping 7z state extraction for boot mode '$bootMode'."
           }
+          $global:LASTEXITCODE = 0
 
       - name: 03b Setup Pagefile audio VDD W drive G drive junctions and TikTok Studio
         run: |
@@ -2341,12 +2354,15 @@ jobs:
                 if ($infFile) {
                   $nefcon = Get-ChildItem -LiteralPath 'C:\Tools\VDD' -Filter 'nefcon*.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
                   $devcon = Get-ChildItem -LiteralPath 'C:\Tools\VDD' -Filter 'devcon*.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+                  $prevPnp = $ErrorActionPreference
+                  $ErrorActionPreference = 'Continue'
                   if ($nefcon) {
                     & $nefcon.FullName --create-device-node --hardware-id 'Root\MttVDD' --class-name 'Display' --class-guid '4d36e968-e325-11ce-bfc1-08002be10318' 2>$null | Out-Null
                   } elseif ($devcon) {
                     & $devcon.FullName install $infFile.FullName 'Root\MttVDD' 2>$null | Out-Null
                   }
                   & pnputil.exe /add-driver $infFile.FullName /install 2>$null | Out-Null
+                  $ErrorActionPreference = $prevPnp
                 }
               }
               Remove-Item -LiteralPath $vddFile -Force -ErrorAction SilentlyContinue
@@ -2354,6 +2370,7 @@ jobs:
           } catch {
             Write-RelayLog "Virtual-Display-Driver install warning: $_" 'WARN'
           }
+          $global:LASTEXITCODE = 0
 
           Write-RelayLog 'Configuring display resolutions (1920x1080@60Hz / 1280x720@60Hz) via Win32 ChangeDisplaySettingsEx...'
           $dispCs = '
@@ -2727,6 +2744,7 @@ jobs:
           Write-RelayLog 'Starting RelaySystemDaemon and RelaySyncDaemon as SYSTEM...'
           Start-Detached -TaskName 'RelaySystemDaemon' -Exe 'powershell.exe' -Arguments '-NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\daemon.ps1"' -AsSystem
           Start-Detached -TaskName 'RelaySyncDaemon' -Exe 'powershell.exe' -Arguments '-NoProfile -ExecutionPolicy Bypass -File "C:\Persist\scripts\sync-daemon.ps1"' -AsSystem
+          $global:LASTEXITCODE = 0
           Write-RelayLog 'Step 03b completed successfully.'
 
       - name: 04 Launch apps in user session, start agents, and handoff Tailscale IP
@@ -2790,6 +2808,7 @@ jobs:
           Remove-Marker -MarkerName $cfg.cancel_file
 
           $autoLive = Test-Path -LiteralPath 'C:\Persist\control\auto-live.enabled'
+          $global:LASTEXITCODE = 0
           Write-RelayLog '================ STUDIO MACHINE SUMMARY ================'
           Write-RelayLog "Boot Mode      : $bootMode"
           Write-RelayLog "Tailscale Host : $($cfg.ts_hostname)"
@@ -2825,6 +2844,7 @@ jobs:
             Stop-TailscaleNow
             Write-Utf8NoBom -Path 'C:\Persist\control\shutdown.flag' -Content 'boot-failure'
           }
+          $global:LASTEXITCODE = 0
 
       - name: 05 Run 24-7 session loop, live monitor, and handle auto or manual switch
         run: |
@@ -2875,6 +2895,7 @@ jobs:
             if ($zRc -ne 0 -or -not (Test-Path -LiteralPath $OutArchive)) {
               throw "7z pack failed with code $zRc"
             }
+            $global:LASTEXITCODE = 0
             return $OutArchive
           }
 
@@ -2975,6 +2996,7 @@ jobs:
             Write-Utf8NoBom -Path 'C:\Persist\control\shutdown.flag' -Content ((Get-Date).ToUniversalTime().ToString('o'))
             Write-Utf8NoBom -Path 'C:\Persist\control\request.status' -Content 'DONE: Zero-App-Closure studio handoff completed cleanly.'
             Start-Sleep -Seconds 3
+            $global:LASTEXITCODE = 0
             return $true
           }
 
@@ -3060,3 +3082,4 @@ jobs:
 
             Sleep-Poll -Seconds $pollSec
           }
+          $global:LASTEXITCODE = 0
